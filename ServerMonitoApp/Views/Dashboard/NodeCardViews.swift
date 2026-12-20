@@ -842,7 +842,13 @@ private struct SegmentedNodeCardView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         HStack(spacing: 6) {
-                            if node.billing.price > 0 {
+                            if node.billing.price == -1 {
+                                Text("免费")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            } else if node.billing.price > 0 {
                                 Text(String(format: "%.2f %@", node.billing.price, node.billing.currency))
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(.secondary)

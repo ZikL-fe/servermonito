@@ -36,7 +36,8 @@ struct NodeConfigView: View {
     @State private var saveSucceeded = true
 
     private static let presetCycleDays: [(Int, String)] = [
-        (0, "一次性"),
+        (-1, "一次性"),
+        (0, "未设置"),
         (1, "天"),
         (7, "周"),
         (30, "月"),
@@ -197,12 +198,12 @@ struct NodeConfigView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Spacer(minLength: 4)
-                        Button("免费") { priceText = "0" }
+                        Button("免费") { priceText = "-1" }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .lineLimit(1)
                             .fixedSize()
-                        Button("按量付费") { priceText = "-1" }
+                        Button("不显示金额") { priceText = "0" }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .lineLimit(1)
@@ -322,7 +323,7 @@ struct NodeConfigView: View {
             hasExpiry = false
         }
         autoRenewal = b.autoRenewal
-        billingCycleDays = max(0, b.billingCycleDays)
+        billingCycleDays = b.billingCycleDays < -1 ? -1 : b.billingCycleDays
         priceText = Self.formatPrice(b.price)
         currency = b.currency.isEmpty ? "$" : b.currency
         bandwidth = b.bandwidth
@@ -432,7 +433,7 @@ struct NodeConfigView: View {
             startDate: startDate,
             expiredAt: hasExpiry ? expiredAt : nil,
             autoRenewal: autoRenewal,
-            billingCycleDays: max(0, billingCycleDays),
+            billingCycleDays: billingCycleDays,
             price: parsedPrice,
             currency: currency.isEmpty ? "$" : currency,
             bandwidth: bandwidth,

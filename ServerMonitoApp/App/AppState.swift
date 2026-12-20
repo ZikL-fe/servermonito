@@ -722,10 +722,18 @@ public final class AppState: ObservableObject {
                 byID[task.id] = task
             }
         }
+        // Keep the adapter-provided order (Komari returns ping tasks in weight/id order)
+        // instead of reordering by availability/id.
+        var order: [Int: Int] = [:]
+        var nextIndex = 0
+        for task in incoming + existing where order[task.id] == nil {
+            order[task.id] = nextIndex
+            nextIndex += 1
+        }
         return byID.values.sorted { lhs, rhs in
-            if (lhs.latestMs >= 0) != (rhs.latestMs >= 0) {
-                return lhs.latestMs >= 0
-            }
+            let l = order[lhs.id] ?? Int.max
+            let r = order[rhs.id] ?? Int.max
+            if l != r { return l < r }
             return lhs.id < rhs.id
         }
     }

@@ -18,7 +18,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     private var _unsupportedRPC2Methods: Set<String> = []
     private var _cachedPingTaskDefs: (fetchedAt: Date, defs: [PingTaskDefinition])?
 
-    private static let pingTaskDefsTTL: TimeInterval = 300
+    private static let pingTaskDefsTTL: TimeInterval = 60
     private static let isoFormatterLock = NSLock()
     private static let isoFormatterWithFractional: ISO8601DateFormatter = {
         let fmt = ISO8601DateFormatter()
@@ -293,7 +293,9 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         let clients: [String]
 
         func applies(to uuid: String) -> Bool {
-            clients.isEmpty || clients.contains(uuid)
+            // Komari's PingTask.AppliesToClient only matches explicitly assigned
+            // client UUIDs; an empty `clients` list means "not assigned to any node".
+            clients.contains(uuid)
         }
     }
 
@@ -311,7 +313,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 let nodesAny = try await nodesRaw
                 clientDicts = Self.extractNodeDicts(from: nodesAny)
                 if let latestAny = try? await latestRaw as? [String: [String: Any]] {
-                    latestDict = latestAny
+                    latestDict = latestAny.mapValues { Self.normalizeFlatStatusRecord($0) }
                 }
             } catch let err as PanelAdapterError {
                 switch err {
@@ -399,7 +401,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                     }
                     for await (idx, stats) in group {
                         if let stats, !stats.isEmpty {
-                            results[idx].pingTasks = stats
+                            let preferredOrder = pingTaskDefs
+                                .filter { $0.applies(to: results[idx].remoteID) }
+                                .map(\.summary.id)
+                            results[idx].pingTasks = Self.orderPingSummaries(stats, preferredIDs: preferredOrder)
                         }
                         if let first = results[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
                             results[idx].metrics.latencyMs = first.latestMs
@@ -473,7 +478,9 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             var normalized: [String: [String: Any]] = [:]
             for (uuid, report) in reports {
                 var enriched = Self.flattenWSReport(report)
-                if !onlineSet.isEmpty {
+                // Always honor the server's online array, including the empty
+                // array (all nodes offline) case.
+                if payload["online"] != nil {
                     enriched["online"] = onlineSet.contains(uuid)
                 }
                 normalized[uuid] = enriched
@@ -696,6 +703,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                         let payload = (root["data"] as? [String: Any]) ?? root
                         let onlineSet = Set((payload["online"] as? [String]) ?? [])
+                        let hasOnlineList = payload["online"] != nil
                         let reports = (payload["data"] as? [String: [String: Any]])
                             ?? (payload["clients"] as? [String: [String: Any]])
                             ?? [:]
@@ -727,11 +735,11 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                         var nextNodes = cachedNodes
                         for idx in nextNodes.indices {
                             let uuid = nextNodes[idx].remoteID
-                            if !onlineSet.isEmpty {
+                            if hasOnlineList {
                                 nextNodes[idx].isOnline = onlineSet.contains(uuid)
                             }
                             if let report = reports[uuid] {
-                                if onlineSet.isEmpty, let onlineFlag = report["online"] as? Bool {
+                                if !hasOnlineList, let onlineFlag = report["online"] as? Bool {
                                     nextNodes[idx].isOnline = onlineFlag
                                 }
                                 nextNodes[idx] = mergeWSReport(report, into: nextNodes[idx])
@@ -823,6 +831,18 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         if let cached = cachedPingTaskDefinitionsIfFresh() {
             return cached
         }
+        // Prefer the admin endpoint when authenticated: unlike `public:getPublicPingTasks`
+        // it includes each task's `target`, while still returning tasks in Komari's
+        // canonical weight/id order.
+        if panel.authMode == .credentials || panel.authMode == .apiKey {
+            if let adminRes = try? await callRPC2(method: "admin:getAllPingTasks", params: [:], secrets: secrets) {
+                let parsed = Self.parsePingTaskDefinitions(from: adminRes)
+                if !parsed.isEmpty {
+                    storeCachedPingTaskDefinitions(parsed)
+                    return parsed
+                }
+            }
+        }
         if let rpcRes = try? await callRPC2(method: "public:getPublicPingTasks", params: [:], secrets: secrets) {
             let parsed = Self.parsePingTaskDefinitions(from: rpcRes)
             storeCachedPingTaskDefinitions(parsed)
@@ -879,10 +899,12 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             }
         }
         if let res = try? await callRPC2(method: "common:getNodeRecentStatus", params: ["uuid": uuid], secrets: secrets) {
-            if let arr = res as? [[String: Any]], !arr.isEmpty { return arr }
+            if let arr = res as? [[String: Any]], !arr.isEmpty {
+                return arr.map { Self.normalizeFlatStatusRecord($0) }
+            }
             if let dict = res as? [String: Any],
                let arr = (dict["data"] as? [[String: Any]]) ?? (dict["records"] as? [[String: Any]]) ?? (dict[uuid] as? [[String: Any]]) ?? (dict["list"] as? [[String: Any]]), !arr.isEmpty {
-                return arr
+                return arr.map { Self.normalizeFlatStatusRecord($0) }
             }
         }
         if let url = try? makeURL("/api/records/load", query: [
@@ -896,7 +918,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 return arr
             }
         }
-        if let loadRes = try? await callRPC2(method: "public:getRecordsByUUID", params: ["uuid": uuid, "hours": 1], secrets: secrets) as? [String: Any],
+        if let loadRes = try? await callRPC2(method: "public:getRecordsByUUID", params: ["uuid": uuid, "hours": "1"], secrets: secrets) as? [String: Any],
            let arr = (loadRes["records"] as? [[String: Any]]) ?? (loadRes["data"] as? [[String: Any]]), !arr.isEmpty {
             return arr
         }
@@ -917,7 +939,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             }
         }
         // 2. Fallback RPC2 public:getRecordsByUUID
-        if let loadRes = try? await callRPC2(method: "public:getRecordsByUUID", params: ["uuid": uuid, "hours": hours], secrets: secrets) as? [String: Any],
+        if let loadRes = try? await callRPC2(method: "public:getRecordsByUUID", params: ["uuid": uuid, "hours": String(hours)], secrets: secrets) as? [String: Any],
            let arr = (loadRes["records"] as? [[String: Any]]) ?? (loadRes["data"] as? [[String: Any]]), !arr.isEmpty {
             return arr
         }
@@ -1000,7 +1022,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
 
         // 2. RPC2 fallback public:getPingRecords
         if grouped.isEmpty,
-           let res = try? await callRPC2(method: "public:getPingRecords", params: ["uuid": uuid, "hours": hours], secrets: secrets) as? [String: Any] {
+           let res = try? await callRPC2(method: "public:getPingRecords", params: ["uuid": uuid, "hours": String(hours)], secrets: secrets) as? [String: Any] {
             if parsedTasks.isEmpty, let tasksArr = res["tasks"] as? [[String: Any]] {
                 parsedTasks = Self.parsePingTasks(from: tasksArr)
             }
@@ -1342,7 +1364,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             .filter { !$0.isEmpty }
         let expiredAt = parseISO8601(clientDict["expired_at"] as? String ?? "")
         let createdAt = parseISO8601(clientDict["created_at"] as? String ?? "")
-        let limitType = TrafficLimitType(rawValue: (clientDict["traffic_limit_type"] as? String) ?? "max") ?? .max
+        let rawLimitType = ((clientDict["traffic_limit_type"] as? String) ?? "max")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let limitType = TrafficLimitType(rawValue: rawLimitType) ?? .max
         let publicRemarkRaw = (clientDict["public_remark"] as? String) ?? ""
         let adminRemark = (clientDict["remark"] as? String) ?? ""
         let rawCurrency = (clientDict["currency"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1415,7 +1440,8 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 .filter { !$0.isEmpty }
                 .joined(separator: ";"),
             "price": billing.price,
-            "billing_cycle": max(0, billing.billingCycleDays),
+            // Komari uses -1 for a one-time purchase; 0 means unset.
+            "billing_cycle": billing.billingCycleDays < -1 ? -1 : billing.billingCycleDays,
             "auto_renewal": billing.autoRenewal,
             "currency": billing.currency.isEmpty ? "$" : billing.currency,
             "traffic_limit": max(0, billing.trafficLimitBytes),
@@ -1557,6 +1583,70 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         return nil
     }
 
+    static func parseInt64(_ any: Any?) -> Int64? {
+        if let num = any as? NSNumber { return num.int64Value }
+        if let str = any as? String, let v = Int64(str.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return v
+        }
+        return nil
+    }
+
+    /// Resolves a byte total, treating missing, zero, or negative values as "unknown"
+    /// and falling back to the static client metadata (`mem_total`, `swap_total`, `disk_total`).
+    static func positiveInt64(_ any: Any?, fallback: Int64 = 0) -> Int64 {
+        if let value = parseInt64(any), value > 0 { return value }
+        return max(0, fallback)
+    }
+
+    static func resolvedTotalBytes(nestedTotal: Any?, flatTotal: Any?, fallback: Int64) -> Int64 {
+        let nested = positiveInt64(nestedTotal, fallback: 0)
+        if nested > 0 { return nested }
+        return positiveInt64(flatTotal, fallback: fallback)
+    }
+
+    /// `common:getNodesLatestStatus` and `common:getNodeRecentStatus` flatten v2 reports
+    /// with `connections` = TCP + UDP and `connections_udp` = UDP. The rest of the app uses
+    /// the canonical flat schema where `connections` is TCP, so normalize those endpoints.
+    static func normalizeFlatStatusRecord(_ record: [String: Any]) -> [String: Any] {
+        var out = record
+        if (record["connections"] as? [String: Any]) != nil { return out }
+        if let total = parseInt(record["connections"]) {
+            let udp = max(0, parseInt(record["connections_udp"]) ?? 0)
+            out["connections"] = NSNumber(value: max(0, total - udp))
+        }
+        return out
+    }
+
+    /// Stable ordering that follows the server's task order (Komari returns ping tasks
+    /// ordered by weight ASC, id ASC) while keeping unknown tasks in their original order.
+    static func orderPingSummaries(_ tasks: [PingTaskSummary], preferredIDs: [Int]) -> [PingTaskSummary] {
+        guard tasks.count > 1, !preferredIDs.isEmpty else { return tasks }
+        var rank: [Int: Int] = [:]
+        for (idx, id) in preferredIDs.enumerated() where rank[id] == nil {
+            rank[id] = idx
+        }
+        return tasks.enumerated().sorted { lhs, rhs in
+            let lRank = rank[lhs.element.id] ?? Int.max
+            let rRank = rank[rhs.element.id] ?? Int.max
+            if lRank != rRank { return lRank < rRank }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    static func parseGPUDevices(from any: Any?) -> [GPUDeviceMetric] {
+        guard let arr = any as? [[String: Any]] else { return [] }
+        return arr.enumerated().map { index, item in
+            let rawName = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return GPUDeviceMetric(
+                name: rawName.isEmpty ? "GPU \(index + 1)" : rawName,
+                memoryTotalBytes: parseInt64(item["memory_total"]) ?? 0,
+                memoryUsedBytes: parseInt64(item["memory_used"]) ?? 0,
+                utilizationPercent: (item["utilization"] as? NSNumber)?.doubleValue ?? 0,
+                temperatureCelsius: (item["temperature"] as? NSNumber)?.doubleValue ?? 0
+            )
+        }
+    }
+
     static func extractNodeDicts(from any: Any) -> [[String: Any]] {
         if let arr = any as? [[String: Any]] {
             return arr
@@ -1608,6 +1698,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         if let conn = report["connections"] as? [String: Any] {
             if let tcp = conn["tcp"] { flat["connections"] = tcp }
             if let udp = conn["udp"] { flat["connections_udp"] = udp }
+        }
+        if let gpu = report["gpu"] as? [String: Any] {
+            if let avg = gpu["average_usage"] { flat["gpu"] = avg }
+            if let detailed = gpu["detailed_info"] { flat["gpu_detailed_info"] = detailed }
         }
         return flat
     }
@@ -1693,12 +1787,12 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 guard let tid = tidFromSeries ?? parseInt(ptTags["task_id"] ?? pt["task_id"]), tid > 0 else { continue }
                 let timeStr = (pt["time"] as? String) ?? (pt["created_at"] as? String) ?? ""
                 guard let date = parseISO8601(timeStr) else { continue }
-                let val: Int
-                if let numVal = (pt["value"] as? NSNumber)?.doubleValue {
-                    val = numVal < 0 ? -1 : Int(round(numVal))
-                } else {
-                    val = -1
-                }
+                // `public:queryMetrics` with `fill_empty=true` encodes both missing
+                // buckets and packet loss as JSON null. Treat null as a missing gap
+                // (don't synthesize a -1 packet-loss sample). Explicit negative
+                // numbers still mean packet loss.
+                guard let numVal = pt["value"] as? NSNumber else { continue }
+                let val = numVal.doubleValue < 0 ? -1 : Int(round(numVal.doubleValue))
                 grouped[tid, default: []].append(PingPoint(time: date, latencyMs: val))
             }
         }
@@ -1732,7 +1826,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 history: matched?.history ?? []
             ))
         }
-        return out.sorted { $0.id < $1.id }
+        return orderPingSummaries(out.sorted { $0.id < $1.id }, preferredIDs: tasks.map(\.id))
     }
 
     static func parsePingHistory(_ records: [[String: Any]]) -> [PingPoint] {
@@ -1798,11 +1892,16 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             if var prev = byID[t.id] {
                 if !t.name.isEmpty { prev.name = t.name }
                 if !t.target.isEmpty { prev.target = t.target }
-                if t.latestMs >= 0 { prev.latestMs = t.latestMs }
-                if t.avgMs > 0 { prev.avgMs = t.avgMs }
-                if t.minMs > 0 { prev.minMs = t.minMs }
-                if t.maxMs > 0 { prev.maxMs = t.maxMs }
-                if t.lossPercent > 0 { prev.lossPercent = t.lossPercent }
+                let hasSignal = t.latestMs >= 0 || t.avgMs > 0 || t.maxMs > 0 || t.minMs > 0 || t.lossPercent > 0
+                if hasSignal {
+                    if t.latestMs >= 0 { prev.latestMs = t.latestMs }
+                    prev.avgMs = t.avgMs
+                    prev.minMs = t.minMs
+                    prev.maxMs = t.maxMs
+                    prev.lossPercent = t.lossPercent
+                    if let p50 = t.p50Ms { prev.p50Ms = p50 }
+                    if let p99 = t.p99Ms { prev.p99Ms = p99 }
+                }
                 byID[t.id] = prev
             } else {
                 byID[t.id] = t
@@ -1813,17 +1912,14 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 if !t.name.isEmpty && !t.name.hasPrefix("Ping #") { prev.name = t.name }
                 if !t.type.isEmpty { prev.type = t.type }
                 if !t.target.isEmpty { prev.target = t.target }
-                if t.latestMs >= 0 || prev.latestMs < 0 {
+                let hasSignal = t.latestMs >= 0 || t.avgMs > 0 || t.maxMs > 0 || t.minMs > 0 || t.lossPercent > 0
+                if hasSignal {
                     prev.latestMs = t.latestMs
-                }
-                if t.avgMs > 0 || t.maxMs > 0 || prev.avgMs == 0 {
                     prev.avgMs = t.avgMs
                     prev.minMs = t.minMs
                     prev.maxMs = t.maxMs
-                }
-                if let p50 = t.p50Ms { prev.p50Ms = p50 }
-                if let p99 = t.p99Ms { prev.p99Ms = p99 }
-                if t.lossPercent > 0 || t.latestMs >= 0 {
+                    prev.p50Ms = t.p50Ms
+                    prev.p99Ms = t.p99Ms
                     prev.lossPercent = t.lossPercent
                 }
                 byID[t.id] = prev
@@ -1859,25 +1955,27 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             byID[tid] = item
         }
 
-        // Preserve task order: stats/bundle order first, then remaining by id
-        return byID.values.sorted { lhs, rhs in
-            if (lhs.latestMs >= 0) != (rhs.latestMs >= 0) {
-                return lhs.latestMs >= 0
-            }
-            return lhs.id < rhs.id
-        }
+        // Preserve the server's canonical task order (taskDefs comes from
+        // public:getPublicPingTasks / admin:getAllPingTasks, ordered by weight then id).
+        let preferredIDs = taskDefs.map(\.id)
+            + existing.map(\.id)
+            + bundleTasks.map(\.id)
+            + stats.map(\.id)
+            + recordsByTask.keys.sorted()
+            + byID.keys.sorted()
+        return orderPingSummaries(Array(byID.values), preferredIDs: preferredIDs)
     }
 
     private func mapKomariNode(clientDict: [String: Any], statusDict: [String: Any], pingTasks: [PingTaskSummary]) -> ServerNode {
         let uuid = (clientDict["uuid"] as? String) ?? UUID().uuidString
         let name = (clientDict["name"] as? String) ?? uuid
-        let os = (clientDict["os"] as? String) ?? "Linux"
+        let os = (clientDict["os"] as? String) ?? ""
         let tagsStr = (clientDict["tags"] as? String) ?? ""
         let tags = tagsStr.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 
-        let memTotal = (statusDict["ram_total"] as? NSNumber)?.int64Value ?? (clientDict["mem_total"] as? NSNumber)?.int64Value ?? 0
-        let swapTotal = (statusDict["swap_total"] as? NSNumber)?.int64Value ?? (clientDict["swap_total"] as? NSNumber)?.int64Value ?? 0
-        let diskTotal = (statusDict["disk_total"] as? NSNumber)?.int64Value ?? (clientDict["disk_total"] as? NSNumber)?.int64Value ?? 0
+        let memTotal = Self.positiveInt64(statusDict["ram_total"], fallback: Self.positiveInt64(clientDict["mem_total"]))
+        let swapTotal = Self.positiveInt64(statusDict["swap_total"], fallback: Self.positiveInt64(clientDict["swap_total"]))
+        let diskTotal = Self.positiveInt64(statusDict["disk_total"], fallback: Self.positiveInt64(clientDict["disk_total"]))
 
         let statusPingSummaries: [PingTaskSummary]
         if let pingMap = statusDict["ping"] as? [String: Any], !pingMap.isEmpty {
@@ -1908,8 +2006,9 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             processCount: (statusDict["process"] as? NSNumber)?.intValue ?? 0,
             uptimeSeconds: (statusDict["uptime"] as? NSNumber)?.int64Value ?? 0,
             temperatureCelsius: (statusDict["temp"] as? NSNumber)?.doubleValue,
-            gpuAveragePercent: (statusDict["gpu"] as? NSNumber)?.doubleValue,
-            gpus: [],
+            gpuAveragePercent: (statusDict["gpu"] as? NSNumber)?.doubleValue
+                ?? (statusDict["gpu_average_usage"] as? NSNumber)?.doubleValue,
+            gpus: Self.parseGPUDevices(from: statusDict["gpu_detailed_info"]),
             latencyMs: initialLatency,
             updatedAt: Self.parseReportTimestamp(from: statusDict) ?? Date()
         )
@@ -1924,15 +2023,15 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             panelName: panel.name,
             remoteID: uuid,
             name: name,
-            region: (clientDict["region"] as? String) ?? "US",
+            region: (clientDict["region"] as? String) ?? "",
             group: (clientDict["group"] as? String) ?? "",
             tags: tags,
             weight: Self.parseInt(clientDict["weight"]) ?? 0,
             isOnline: isOnline,
             isHidden: (clientDict["hidden"] as? Bool) ?? false,
-            cpuName: (clientDict["cpu_name"] as? String) ?? "Unknown CPU",
-            cpuCores: (clientDict["cpu_cores"] as? Int) ?? 1,
-            arch: (clientDict["arch"] as? String) ?? "x86_64",
+            cpuName: (clientDict["cpu_name"] as? String) ?? "",
+            cpuCores: Self.parseInt(clientDict["cpu_cores"]) ?? 0,
+            arch: (clientDict["arch"] as? String) ?? "",
             os: os,
             kernelVersion: (clientDict["kernel_version"] as? String) ?? "",
             virtualization: (clientDict["virtualization"] as? String) ?? "",
@@ -1993,6 +2092,9 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         if let uptime = (report["uptime"] as? NSNumber)?.int64Value { node.metrics.uptimeSeconds = uptime }
         if let tempVal = (report["temp"] as? NSNumber)?.doubleValue { node.metrics.temperatureCelsius = tempVal }
         if let avgGpu = (gpu?["average_usage"] as? NSNumber)?.doubleValue { node.metrics.gpuAveragePercent = avgGpu }
+        if let gpuDetails = gpu?["detailed_info"] {
+            node.metrics.gpus = Self.parseGPUDevices(from: gpuDetails)
+        }
         if let pingMap = report["ping"] as? [String: Any], !pingMap.isEmpty {
             let parsedPing = Self.parseLatestStatusPing(pingMap, tasks: node.pingTasks)
             if !parsedPing.isEmpty {
@@ -2035,25 +2137,23 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 cpu = (r["cpu"] as? NSNumber)?.doubleValue ?? 0
             }
 
-            let ramUsed: Double
-            let ramTot: Double
-            if let ramDict = r["ram"] as? [String: Any] {
-                ramUsed = (ramDict["used"] as? NSNumber)?.doubleValue ?? 0
-                ramTot = max(1, (ramDict["total"] as? NSNumber)?.doubleValue ?? Double(updated.metrics.ramTotalBytes))
-            } else {
-                ramUsed = (r["ram"] as? NSNumber)?.doubleValue ?? 0
-                ramTot = max(1, (r["ram_total"] as? NSNumber)?.doubleValue ?? Double(updated.metrics.ramTotalBytes))
-            }
+            let ramDict = r["ram"] as? [String: Any]
+            let ramUsed = (ramDict?["used"] as? NSNumber)?.doubleValue
+                ?? (r["ram"] as? NSNumber)?.doubleValue ?? 0
+            let ramTot = Double(Self.resolvedTotalBytes(
+                nestedTotal: ramDict?["total"],
+                flatTotal: r["ram_total"],
+                fallback: updated.metrics.ramTotalBytes
+            ))
 
-            let swapUsed: Double
-            let swapTot: Double
-            if let swapDict = r["swap"] as? [String: Any] {
-                swapUsed = (swapDict["used"] as? NSNumber)?.doubleValue ?? 0
-                swapTot = max(1, (swapDict["total"] as? NSNumber)?.doubleValue ?? Double(updated.metrics.swapTotalBytes))
-            } else {
-                swapUsed = (r["swap"] as? NSNumber)?.doubleValue ?? 0
-                swapTot = max(1, (r["swap_total"] as? NSNumber)?.doubleValue ?? Double(updated.metrics.swapTotalBytes))
-            }
+            let swapDict = r["swap"] as? [String: Any]
+            let swapUsed = (swapDict?["used"] as? NSNumber)?.doubleValue
+                ?? (r["swap"] as? NSNumber)?.doubleValue ?? 0
+            let swapTot = Double(Self.resolvedTotalBytes(
+                nestedTotal: swapDict?["total"],
+                flatTotal: r["swap_total"],
+                fallback: updated.metrics.swapTotalBytes
+            ))
 
             let netIn: Double
             let netOut: Double
@@ -2076,9 +2176,11 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             }
 
             let proc = (r["process"] as? NSNumber)?.doubleValue ?? 0
+            let ramPct = ramTot > 0 ? min(100, max(0, ramUsed / ramTot * 100.0)) : 0
+            let swapPct = swapTot > 0 ? min(100, max(0, swapUsed / swapTot * 100.0)) : 0
 
             cpuSamples.append(MetricSample(timestamp: ts, value: cpu))
-            ramSamples.append(MetricSample(timestamp: ts, value: ramUsed / ramTot * 100.0, secondaryValue: swapUsed / swapTot * 100.0))
+            ramSamples.append(MetricSample(timestamp: ts, value: ramPct, secondaryValue: swapPct))
             netSamples.append(MetricSample(timestamp: ts, value: netIn, secondaryValue: netOut))
             connSamples.append(MetricSample(timestamp: ts, value: tcp, secondaryValue: udp, tertiaryValue: proc))
         }
@@ -2210,25 +2312,25 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 cpu = (r["cpu"] as? NSNumber)?.doubleValue ?? 0
             }
 
-            let ramUsed: Double
-            let ramTot: Double
-            if let ramDict = r["ram"] as? [String: Any] {
-                ramUsed = (ramDict["used"] as? NSNumber)?.doubleValue ?? 0
-                ramTot = max(1, (ramDict["total"] as? NSNumber)?.doubleValue ?? Double(ramTotalBytes))
-            } else {
-                ramUsed = (r["ram"] as? NSNumber)?.doubleValue ?? 0
-                ramTot = max(1, (r["ram_total"] as? NSNumber)?.doubleValue ?? Double(ramTotalBytes))
-            }
+            let ramDict = r["ram"] as? [String: Any]
+            let ramUsed = (ramDict?["used"] as? NSNumber)?.doubleValue
+                ?? (r["ram"] as? NSNumber)?.doubleValue ?? 0
+            // Komari v1.7 metric-store records leave ram_total/swap_total at 0;
+            // use the live/static client totals as the denominator in that case.
+            let ramTot = Double(Self.resolvedTotalBytes(
+                nestedTotal: ramDict?["total"],
+                flatTotal: r["ram_total"],
+                fallback: ramTotalBytes
+            ))
 
-            let swapUsed: Double
-            let swapTot: Double
-            if let swapDict = r["swap"] as? [String: Any] {
-                swapUsed = (swapDict["used"] as? NSNumber)?.doubleValue ?? 0
-                swapTot = max(1, (swapDict["total"] as? NSNumber)?.doubleValue ?? Double(swapTotalBytes))
-            } else {
-                swapUsed = (r["swap"] as? NSNumber)?.doubleValue ?? 0
-                swapTot = max(1, (r["swap_total"] as? NSNumber)?.doubleValue ?? Double(swapTotalBytes))
-            }
+            let swapDict = r["swap"] as? [String: Any]
+            let swapUsed = (swapDict?["used"] as? NSNumber)?.doubleValue
+                ?? (r["swap"] as? NSNumber)?.doubleValue ?? 0
+            let swapTot = Double(Self.resolvedTotalBytes(
+                nestedTotal: swapDict?["total"],
+                flatTotal: r["swap_total"],
+                fallback: swapTotalBytes
+            ))
 
             let netIn: Double
             let netOut: Double
@@ -2265,10 +2367,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 load15 = (r["load15"] as? NSNumber)?.doubleValue
             }
 
-            let hasSwapTotal = swapTotalBytes > 0 || (((r["swap_total"] as? NSNumber)?.doubleValue ?? 0) > 0)
-            let swapPct = hasSwapTotal ? min(100, max(0, swapUsed / swapTot * 100.0)) : 0
+            let ramPct = ramTot > 0 ? min(100, max(0, ramUsed / ramTot * 100.0)) : 0
+            let swapPct = swapTot > 0 ? min(100, max(0, swapUsed / swapTot * 100.0)) : 0
             cpuSamples.append(MetricSample(timestamp: ts, value: cpu))
-            ramSamples.append(MetricSample(timestamp: ts, value: min(100, max(0, ramUsed / ramTot * 100.0)), secondaryValue: swapPct))
+            ramSamples.append(MetricSample(timestamp: ts, value: ramPct, secondaryValue: swapPct))
             netSamples.append(MetricSample(timestamp: ts, value: netIn, secondaryValue: netOut))
             connSamples.append(MetricSample(timestamp: ts, value: tcp, secondaryValue: udp, tertiaryValue: proc))
             loadSamples.append(MetricSample(timestamp: ts, value: load1, secondaryValue: load5, tertiaryValue: load15))
@@ -2441,13 +2543,16 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         for bt in bundleTasks where bt.id > 0 {
             if var existing = byID[bt.id] {
                 mergeMetadata(into: &existing, from: bt)
-                if bt.latestMs >= 0 { existing.latestMs = bt.latestMs }
-                if bt.avgMs > 0 {
+                let hasSignal = bt.latestMs >= 0 || bt.avgMs > 0 || bt.maxMs > 0 || bt.minMs > 0 || bt.lossPercent > 0
+                if hasSignal {
+                    if bt.latestMs >= 0 { existing.latestMs = bt.latestMs }
                     existing.avgMs = bt.avgMs
                     existing.minMs = bt.minMs
                     existing.maxMs = bt.maxMs
+                    existing.lossPercent = bt.lossPercent
+                    if let p50 = bt.p50Ms { existing.p50Ms = p50 }
+                    if let p99 = bt.p99Ms { existing.p99Ms = p99 }
                 }
-                if bt.lossPercent > 0 { existing.lossPercent = bt.lossPercent }
                 byID[bt.id] = existing
             } else {
                 byID[bt.id] = bt
@@ -2504,27 +2609,50 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             byID[tid] = item
         }
 
-        return byID.values
-            .filter { !$0.history.isEmpty || $0.latestMs >= 0 || $0.avgMs > 0 }
-            .sorted { lhs, rhs in
-                if (lhs.latestMs >= 0) != (rhs.latestMs >= 0) {
-                    return lhs.latestMs >= 0
-                }
-                return lhs.id < rhs.id
-            }
+        let filtered = byID.values.filter { !$0.history.isEmpty || $0.latestMs >= 0 || $0.avgMs > 0 }
+        let preferredIDs = taskDefs.map(\.id)
+            + metadataHints.map(\.id)
+            + bundleTasks.map(\.id)
+            + stats.map(\.id)
+            + rawRecordsByTask.keys.sorted()
+            + filtered.map(\.id).sorted()
+        return orderPingSummaries(Array(filtered), preferredIDs: preferredIDs)
     }
 
     static func parseISO8601(_ str: String) -> Date? {
-        guard !str.isEmpty else { return nil }
-        let hasFractional = str.contains(".")
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("0001-") else { return nil }
+        // Go's time.Time marshals RFC3339Nano with up to 9 fractional digits.
+        // Foundation's ISO8601DateFormatter only reliably accepts milliseconds,
+        // so clamp longer fractions to 3 digits before parsing.
+        var normalized = trimmed
+        if let dot = trimmed.firstIndex(of: ".") {
+            let digitStart = trimmed.index(after: dot)
+            var digitEnd = digitStart
+            while digitEnd < trimmed.endIndex, trimmed[digitEnd].isNumber {
+                digitEnd = trimmed.index(after: digitEnd)
+            }
+            let digitCount = trimmed.distance(from: digitStart, to: digitEnd)
+            if digitCount > 0 && digitCount != 3 {
+                let digits = String(trimmed[digitStart..<digitEnd])
+                let padded: String
+                if digitCount > 3 {
+                    padded = String(digits.prefix(3))
+                } else {
+                    padded = digits + String(repeating: "0", count: 3 - digitCount)
+                }
+                normalized = String(trimmed[..<dot]) + "." + padded + String(trimmed[digitEnd...])
+            }
+        }
+        let hasFractional = normalized.contains(".")
         isoFormatterLock.lock()
         defer { isoFormatterLock.unlock() }
         if hasFractional {
-            if let d = isoFormatterWithFractional.date(from: str) { return d }
-            return isoFormatterBasic.date(from: str)
+            if let d = isoFormatterWithFractional.date(from: normalized) { return d }
+            return isoFormatterBasic.date(from: normalized)
         } else {
-            if let d = isoFormatterBasic.date(from: str) { return d }
-            return isoFormatterWithFractional.date(from: str)
+            if let d = isoFormatterBasic.date(from: normalized) { return d }
+            return isoFormatterWithFractional.date(from: normalized)
         }
     }
 

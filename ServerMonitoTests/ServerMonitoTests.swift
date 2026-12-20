@@ -558,10 +558,12 @@ final class ServerMonitoTests: XCTestCase {
             ["id": 20, "name": "香港专用", "type": "tcp", "target": "8.8.8.8", "interval": 30, "clients": ["hk-1"]]
         ]
         let u2Tasks = KomariAdapter.parsePingTasks(from: rawTasks, filterNodeUUID: "jp-1")
-        XCTAssertEqual(u2Tasks.map(\.id), [10])
+        // Komari's PingTask.AppliesToClient requires an explicit client assignment;
+        // an empty `clients` array does not apply to every node.
+        XCTAssertEqual(u2Tasks.map(\.id), [])
 
         let hkTasks = KomariAdapter.parsePingTasks(from: rawTasks, filterNodeUUID: "hk-1")
-        XCTAssertEqual(hkTasks.map(\.id), [10, 20])
+        XCTAssertEqual(hkTasks.map(\.id), [20])
 
         let flattened = KomariAdapter.flattenWSReport([
             "cpu": ["usage": 32.5],
@@ -598,6 +600,114 @@ final class ServerMonitoTests: XCTestCase {
         XCTAssertEqual(mergedNodes[0].cpuHistory.count, 1)
         XCTAssertEqual(mergedNodes[0].pingTasks.count, 1)
         XCTAssertEqual(mergedNodes[0].metrics.latencyMs, 28)
+    }
+
+    func testKomariFlatStatusConnectionsAndHistoryTotals() {
+        let normalized = KomariAdapter.normalizeFlatStatusRecord([
+            "connections": 52,
+            "connections_udp": 7,
+            "online": true
+        ])
+        XCTAssertEqual(KomariAdapter.parseInt(normalized["connections"]), 45)
+        XCTAssertEqual(KomariAdapter.parseInt(normalized["connections_udp"]), 7)
+        XCTAssertEqual(normalized["online"] as? Bool, true)
+
+        let nestedRecord: [String: Any] = ["connections": ["tcp": 42, "udp": 7] as [String: Any]]
+        let nested = KomariAdapter.normalizeFlatStatusRecord(nestedRecord)
+        let nestedConnections = nested["connections"] as? [String: Any]
+        XCTAssertEqual(nestedConnections?["tcp"] as? Int, 42)
+        XCTAssertEqual(nestedConnections?["udp"] as? Int, 7)
+
+        XCTAssertEqual(KomariAdapter.resolvedTotalBytes(nestedTotal: 0, flatTotal: 0, fallback: 1024), 1024)
+        XCTAssertEqual(KomariAdapter.resolvedTotalBytes(nestedTotal: 2048, flatTotal: 0, fallback: 1024), 2048)
+
+        // Komari v1.7 metric-store load records leave ram_total/swap_total at 0.
+        let records: [[String: Any]] = [[
+            "time": "2026-12-20T10:00:00Z",
+            "cpu": 12.5,
+            "ram": 4_294_967_296,
+            "ram_total": 0,
+            "swap": 1_073_741_824,
+            "swap_total": 0,
+            "net_in": 1000,
+            "net_out": 250,
+            "connections": 11,
+            "connections_udp": 3,
+            "process": 90,
+            "load": 0.5
+        ]]
+        let histories = KomariAdapter.extractLoadHistories(
+            from: records,
+            ramTotalBytes: 8_589_934_592,
+            swapTotalBytes: 2_147_483_648,
+            rangeHours: 1
+        )
+        XCTAssertEqual(histories.ram.first?.value ?? 0, 50.0, accuracy: 0.001)
+        XCTAssertEqual(histories.ram.first?.secondaryValue ?? 0, 50.0, accuracy: 0.001)
+        XCTAssertEqual(histories.cpu.first?.value ?? 0, 12.5, accuracy: 0.001)
+        XCTAssertEqual(histories.conn.first?.value ?? 0, 11.0, accuracy: 0.001)
+        XCTAssertEqual(histories.conn.first?.secondaryValue ?? 0, 3.0, accuracy: 0.001)
+    }
+
+    func testKomariPingQueryMetricsSkipsNullGapsAndPreservesTaskOrder() {
+        let response: [String: Any] = [
+            "series": [[
+                "metric_key": "ping.latency_ms",
+                "tags": ["task_id": "1"],
+                "points": [
+                    ["time": "2026-12-20T10:00:00Z", "value": 24.7],
+                    ["time": "2026-12-20T10:01:00Z", "value": NSNull()],
+                    ["time": "2026-12-20T10:02:00Z", "value": -1]
+                ]
+            ]]
+        ]
+        let parsed = KomariAdapter.parsePingQueryMetrics(response)
+        // A null bucket is a chart gap, not packet loss.
+        XCTAssertEqual(parsed[1]?.count, 2)
+        XCTAssertEqual(parsed[1]?[0].latencyMs, 25)
+        XCTAssertEqual(parsed[1]?[1].latencyMs, -1)
+
+        let defs = [
+            PingTaskSummary(id: 20, name: "B", type: "icmp", target: "", intervalSeconds: 60, latestMs: -1, avgMs: 0, minMs: 0, maxMs: 0, lossPercent: 0),
+            PingTaskSummary(id: 10, name: "A", type: "icmp", target: "", intervalSeconds: 60, latestMs: -1, avgMs: 0, minMs: 0, maxMs: 0, lossPercent: 0)
+        ]
+        let stats = [
+            PingTaskSummary(id: 10, name: "A", type: "icmp", target: "", intervalSeconds: 60, latestMs: 33, avgMs: 30, minMs: 20, maxMs: 40, lossPercent: 0),
+            PingTaskSummary(id: 20, name: "B", type: "icmp", target: "", intervalSeconds: 60, latestMs: 44, avgMs: 40, minMs: 30, maxMs: 50, lossPercent: 0)
+        ]
+        let merged = KomariAdapter.mergePingSummaries(
+            nodeUUID: "u1",
+            existing: [],
+            taskDefs: defs,
+            stats: stats,
+            bundleTasks: [],
+            recordsByTask: [:]
+        )
+        XCTAssertEqual(merged.map(\.id), [20, 10])
+        XCTAssertEqual(merged.first?.latestMs, 44)
+
+        // All-loss stats should replace stale latency stats rather than keep old values.
+        let allLoss = [
+            PingTaskSummary(id: 20, name: "B", type: "icmp", target: "", intervalSeconds: 60, latestMs: -1, avgMs: 0, minMs: 0, maxMs: 0, lossPercent: 100)
+        ]
+        let lossMerged = KomariAdapter.mergePingSummaries(
+            nodeUUID: "u1",
+            existing: merged,
+            taskDefs: defs,
+            stats: allLoss,
+            bundleTasks: [],
+            recordsByTask: [:]
+        )
+        XCTAssertEqual(lossMerged.first?.latestMs, -1)
+        XCTAssertEqual(lossMerged.first?.lossPercent ?? 0, 100.0, accuracy: 0.001)
+        XCTAssertEqual(lossMerged.first?.avgMs, 0)
+    }
+
+    func testKomariISO8601NanosecondsAndZeroTime() {
+        let nanosecondDate = KomariAdapter.parseISO8601("2026-12-20T13:00:00.123456789Z")
+        XCTAssertEqual(nanosecondDate, KomariAdapter.parseISO8601("2026-12-20T13:00:00.123Z"))
+        // Go zero time (`expired_at: null`/zero value) must not be treated as a real expiry date.
+        XCTAssertNil(KomariAdapter.parseISO8601("0001-01-01T00:00:00Z"))
     }
 
     func testCardStyleGradientAndSettingsRoundTripCompatibility() throws {
