@@ -608,7 +608,7 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
 
         let effectiveUA = PanelCookieJarRegistry.shared.cloudflareUserAgent(for: panelID)
             ?? (secrets?.cfUserAgent?.isEmpty == false ? secrets?.cfUserAgent : nil)
-            ?? "ServerMonito-iOS/1.2.14"
+            ?? "ServerMonito-iOS/1.2.15"
         setHeader("User-Agent", effectiveUA)
         if !isWebSocket {
             setHeader("Accept", "application/json, */*")

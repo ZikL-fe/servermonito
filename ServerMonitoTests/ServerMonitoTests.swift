@@ -1930,6 +1930,54 @@ final class ServerMonitoTests: XCTestCase {
         let fallbackOnly = CloudflareCookieHelper.selectClearanceCookies(from: [sessionCookie])
         XCTAssertEqual(fallbackOnly.map(\.name), ["session_token"])
     }
+
+    func testKomariShellFileFallbackAndTerminalReattachHelpers() throws {
+        XCTAssertEqual(KomariAdapter.shellEscape("/etc/nginx/my site.conf"), "'/etc/nginx/my site.conf'")
+        XCTAssertEqual(KomariAdapter.shellEscape("a'b"), "'a'\\''b'")
+
+        let lsOutput = """
+        total 24
+        drwxr-xr-x 2 root root 4096 2026-12-20 13:46:12.000000000 +0000 .
+        drwxr-xr-x 3 root root 4096 2026-12-20 13:46:12.000000000 +0000 ..
+        -rw-r--r-- 1 root root 1234 2026-12-20 13:46:12.000000000 +0000 my report.txt
+        drwxr-xr-x 2 root root 4096 2026-12-20 13:46:12.000000000 +0000 app data
+        lrwxrwxrwx 1 root root   15 2026-12-20 13:46:12.000000000 +0000 current -> /opt/app/v2
+        """
+        let unixItems = KomariAdapter.parseShellDirectoryListing(lsOutput, basePath: "/opt")
+        XCTAssertEqual(unixItems.count, 3)
+        // Directories sorted before files, then case-insensitive name
+        XCTAssertEqual(unixItems[0].name, "app data")
+        XCTAssertTrue(unixItems[0].isDirectory)
+        XCTAssertEqual(unixItems[0].path, "/opt/app data")
+        XCTAssertEqual(unixItems[1].name, "current")
+        XCTAssertTrue(unixItems[1].isSymlink)
+        XCTAssertEqual(unixItems[1].path, "/opt/current")
+        XCTAssertEqual(unixItems[2].name, "my report.txt")
+        XCTAssertEqual(unixItems[2].size, 1234)
+        XCTAssertNotNil(unixItems[2].modifiedAt)
+
+        let winOutput = """
+        F\t2048\t2026-12-20T10:00:00Z\tconfig.json
+        D\t0\t2026-12-20T10:00:00Z\tLogs
+        """
+        let winItems = KomariAdapter.parseWindowsDirectoryListing(winOutput, basePath: "/C:/App")
+        XCTAssertEqual(winItems.count, 2)
+        XCTAssertEqual(winItems[0].name, "Logs")
+        XCTAssertTrue(winItems[0].isDirectory)
+        XCTAssertEqual(winItems[1].name, "config.json")
+        XCTAssertEqual(winItems[1].size, 2048)
+
+        XCTAssertEqual(KomariAdapter.extractExecTaskID(from: ["task_id": "t-1"]), "t-1")
+        XCTAssertEqual(KomariAdapter.extractExecTaskID(from: ["data": ["task_id": "t-2"]]), "t-2")
+        XCTAssertEqual(KomariAdapter.extractExecTaskID(from: ["id": "t-3"]), "t-3")
+        XCTAssertNil(KomariAdapter.extractExecTaskID(from: ["task_id": ""]))
+
+        let baseWS = try XCTUnwrap(URL(string: "wss://panel.example.com/api/admin/client/u1/terminal"))
+        let reattached = KomariTerminalSession.reattachURL(base: baseWS, requestID: "req-99")
+        XCTAssertTrue(reattached.absoluteString.contains("request_id=req-99"))
+        XCTAssertTrue(reattached.absoluteString.contains("client_id=servermonito-ios"))
+        XCTAssertEqual(KomariTerminalSession.reattachURL(base: baseWS, requestID: nil), baseWS)
+    }
 }
 
 private final class MockRecoveryAdapter: PanelAdapter, @unchecked Sendable {

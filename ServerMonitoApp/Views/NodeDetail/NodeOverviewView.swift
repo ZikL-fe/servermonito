@@ -9,6 +9,7 @@ struct NodeOverviewView: View {
     let node: ServerNode
     @Binding var selectedRange: MetricTimeRange
     var isLoadingDetail: Bool = false
+    var isVisible: Bool = true
     var topInsetPadding: CGFloat = 6
     var onRefresh: () async -> Void = {}
 
@@ -80,7 +81,7 @@ struct NodeOverviewView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 12) {
+            LazyVStack(spacing: 12) {
                 hardwareSummaryCard
 
                 if node.billing.trafficLimitBytes > 0 {
@@ -112,11 +113,19 @@ struct NodeOverviewView: View {
             await loadProcesses(showSkeleton: false)
         }
         .task(id: "\(node.id)-\(node.isOnline)") {
-            await loadProcesses(showSkeleton: true)
+            if isVisible {
+                await loadProcesses(showSkeleton: true)
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
                 if Task.isCancelled { break }
+                guard isVisible else { continue }
                 await loadProcesses(showSkeleton: false)
+            }
+        }
+        .onChange(of: isVisible) { _, visible in
+            if visible && !hasAttemptedProcessLoad {
+                Task { await loadProcesses(showSkeleton: true) }
             }
         }
         .task(id: "\(node.id)-\(selectedRange.rawValue)") {

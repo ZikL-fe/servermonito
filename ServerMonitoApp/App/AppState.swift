@@ -11,7 +11,7 @@ public final class TerminalSessionContainer: ObservableObject, Identifiable {
     public let transport: TerminalTransportSession
     @Published public var state: TerminalTransportState = .connecting
     @Published public var reattachID: String?
-    @Published public var transcriptBuffer = Data()
+    public var transcriptBuffer = Data()
     public var onLiveBytes: ((Data) -> Void)?
 
     public init(node: ServerNode, panel: PanelConfig, transport: TerminalTransportSession) {
@@ -549,8 +549,12 @@ public final class AppState: ObservableObject {
                 if let verifiedNodes = try? await target.adapter.fetchNodes(secrets: secrets), !verifiedNodes.isEmpty {
                     pendingWeightOverrides.removeValue(forKey: pid)
                     nodesByPanel[pid] = mergeIncomingNodes(verifiedNodes, into: pid)
-                    initialTelemetryPanelIDs.insert(pid)
-                    connectionStates[pid] = .connected
+                    if !initialTelemetryPanelIDs.contains(pid) {
+                        initialTelemetryPanelIDs.insert(pid)
+                    }
+                    if connectionStates[pid] != .connected {
+                        connectionStates[pid] = .connected
+                    }
                 } else {
                     pendingWeightOverrides.removeValue(forKey: pid)
                 }
@@ -934,8 +938,12 @@ public final class AppState: ObservableObject {
             }
             let nodes = try await panelAdapter.fetchNodes(secrets: secrets)
             nodesByPanel[panel.id] = mergeIncomingNodes(nodes, into: panel.id)
-            initialTelemetryPanelIDs.insert(panel.id)
-            connectionStates[panel.id] = .connected
+            if !initialTelemetryPanelIDs.contains(panel.id) {
+                initialTelemetryPanelIDs.insert(panel.id)
+            }
+            if connectionStates[panel.id] != .connected {
+                connectionStates[panel.id] = .connected
+            }
             publishWidgetSnapshots(force: true)
             scheduleExpiryNotificationsIfNeeded()
         } catch let err as PanelAdapterError {
@@ -994,7 +1002,9 @@ public final class AppState: ObservableObject {
                     Task { @MainActor in
                         guard let self, self.activeStreamTokens[panel.id] == streamToken else { return }
                         self.nodesByPanel[panel.id] = self.mergeIncomingNodes(nodes, into: panel.id)
-                        self.initialTelemetryPanelIDs.insert(panel.id)
+                        if !self.initialTelemetryPanelIDs.contains(panel.id) {
+                            self.initialTelemetryPanelIDs.insert(panel.id)
+                        }
                         self.publishWidgetSnapshots()
                         self.scheduleExpiryNotificationsIfNeeded()
                     }
@@ -1002,7 +1012,9 @@ public final class AppState: ObservableObject {
                 onStateChange: { [weak self] state in
                     Task { @MainActor in
                         guard let self, self.activeStreamTokens[panel.id] == streamToken else { return }
-                        self.connectionStates[panel.id] = state
+                        if self.connectionStates[panel.id] != state {
+                            self.connectionStates[panel.id] = state
+                        }
                     }
                 }
             )
@@ -1138,23 +1150,44 @@ public final class AppState: ObservableObject {
             throw PanelAdapterError.invalidURL
         }
         let panelAdapter = adapter(for: panel)
-        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
-        let transport = try await panelAdapter.createTerminalSession(node: node, reattachID: nil, secrets: secrets)
-        let container = TerminalSessionContainer(node: node, panel: panel, transport: transport)
-        terminalSessions.append(container)
-        activeTerminalSessionID = container.id
-        do {
-            try await transport.connect(cols: cols, rows: rows)
-            updateLiveActivity()
-            return container
-        } catch {
-            terminalSessions.removeAll { $0.id == container.id }
-            if activeTerminalSessionID == container.id {
-                activeTerminalSessionID = terminalSessions.first?.id
+        var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+
+        func createAndConnect(using activeSecrets: PanelSecrets?) async throws -> TerminalSessionContainer {
+            let transport = try await panelAdapter.createTerminalSession(node: node, reattachID: nil, secrets: activeSecrets)
+            let container = TerminalSessionContainer(node: node, panel: panel, transport: transport)
+            terminalSessions.append(container)
+            activeTerminalSessionID = container.id
+            do {
+                try await transport.connect(cols: cols, rows: rows)
+                updateLiveActivity()
+                return container
+            } catch {
+                terminalSessions.removeAll { $0.id == container.id }
+                if activeTerminalSessionID == container.id {
+                    activeTerminalSessionID = terminalSessions.first?.id
+                }
+                updateLiveActivity()
+                await transport.disconnect()
+                throw error
             }
-            updateLiveActivity()
-            await transport.disconnect()
-            throw error
+        }
+
+        do {
+            return try await createAndConnect(using: secrets)
+        } catch let err as PanelAdapterError {
+            let shouldReauth: Bool
+            switch err {
+            case .sessionExpired, .authenticationRequired:
+                shouldReauth = (panel.authMode == .credentials || panel.authMode == .githubOrEmergency)
+            default:
+                shouldReauth = false
+            }
+            guard shouldReauth else { throw err }
+            if let refreshed = try await panelAdapter.authenticate(secrets: secrets) {
+                secrets = refreshed
+                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+            }
+            return try await createAndConnect(using: secrets)
         }
     }
 

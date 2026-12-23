@@ -36,6 +36,7 @@ struct NodeDetailContainerView: View {
 
     let initialNode: ServerNode
     @State private var selectedTab: NodeDetailTab = .overview
+    @State private var visitedTabs: Set<NodeDetailTab> = [.overview]
     @State private var selectedTimeRange: MetricTimeRange = .realtime
     @State private var detailSupplement: ServerNode?
     @State private var isLoadingDetail: Bool = false
@@ -53,61 +54,69 @@ struct NodeDetailContainerView: View {
     }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        ZStack {
             overviewTabContent
-                .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
-                .tabItem {
-                    Label("概览", systemImage: "desktopcomputer")
+                .opacity(selectedTab == .overview ? 1 : 0)
+                .allowsHitTesting(selectedTab == .overview)
+                .accessibilityHidden(selectedTab != .overview)
+
+            if visitedTabs.contains(.files) {
+                VStack(spacing: 0) {
+                    topHeaderBar
+                    RemoteFilesView(node: node)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .tag(NodeDetailTab.overview)
+                .opacity(selectedTab == .files ? 1 : 0)
+                .allowsHitTesting(selectedTab == .files)
+                .accessibilityHidden(selectedTab != .files)
+            }
 
-            VStack(spacing: 0) {
-                topHeaderBar
-                RemoteFilesView(node: node)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if visitedTabs.contains(.terminal) {
+                VStack(spacing: 0) {
+                    topHeaderBar
+                    RemoteTerminalView(node: node)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .opacity(selectedTab == .terminal ? 1 : 0)
+                .allowsHitTesting(selectedTab == .terminal)
+                .accessibilityHidden(selectedTab != .terminal)
             }
-            .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
-            .tabItem {
-                Label("文件", systemImage: "folder")
-            }
-            .tag(NodeDetailTab.files)
 
-            VStack(spacing: 0) {
-                topHeaderBar
-                RemoteTerminalView(node: node)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if visitedTabs.contains(.docker) {
+                VStack(spacing: 0) {
+                    topHeaderBar
+                    DockerManagerView(node: node, isEmbeddedInTab: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .opacity(selectedTab == .docker ? 1 : 0)
+                .allowsHitTesting(selectedTab == .docker)
+                .accessibilityHidden(selectedTab != .docker)
             }
-            .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
-            .tabItem {
-                Label("终端", systemImage: "rectangle.on.rectangle")
-            }
-            .tag(NodeDetailTab.terminal)
 
-            VStack(spacing: 0) {
-                topHeaderBar
-                DockerManagerView(node: node, isEmbeddedInTab: true)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if visitedTabs.contains(.config) {
+                VStack(spacing: 0) {
+                    topHeaderBar
+                    NodeConfigView(node: node)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .opacity(selectedTab == .config ? 1 : 0)
+                .allowsHitTesting(selectedTab == .config)
+                .accessibilityHidden(selectedTab != .config)
             }
-            .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
-            .tabItem {
-                Label("容器", systemImage: "cube")
-            }
-            .tag(NodeDetailTab.docker)
-
-            VStack(spacing: 0) {
-                topHeaderBar
-                NodeConfigView(node: node)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
-            .tabItem {
-                Label("配置", systemImage: "gearshape")
-            }
-            .tag(NodeDetailTab.config)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            detailBottomTabBar
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopGesture()
+        .sensoryFeedback(.selection, trigger: selectedTab)
+        .onChange(of: selectedTab) { _, nextTab in
+            visitedTabs.insert(nextTab)
+        }
         .task(id: initialNode.id) {
             await loadDetail(showLoading: node.pingTasks.isEmpty, seedHistories: true)
             while !Task.isCancelled {
@@ -121,12 +130,45 @@ struct NodeDetailContainerView: View {
         }
     }
 
+    private var detailBottomTabBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+                .opacity(0.45)
+            HStack(spacing: 0) {
+                ForEach(NodeDetailTab.allCases) { tab in
+                    let isSelected = selectedTab == tab
+                    Button {
+                        if selectedTab != tab {
+                            selectedTab = tab
+                        }
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 18, weight: isSelected ? .semibold : .regular))
+                                .frame(height: 22)
+                            Text(tab.title)
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                        }
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 7)
+                        .padding(.bottom, 5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .background(.ultraThinMaterial)
+    }
+
     private var overviewTabContent: some View {
         ZStack(alignment: .top) {
             NodeOverviewView(
                 node: node,
                 selectedRange: $selectedTimeRange,
                 isLoadingDetail: isLoadingDetail,
+                isVisible: selectedTab == .overview,
                 topInsetPadding: 54,
                 onRefresh: {
                     await refreshAllDetail()

@@ -128,7 +128,7 @@ struct TrafficProgressBarView: View {
     }
 }
 
-struct NodeCardRouterView: View {
+struct NodeCardRouterView: View, Equatable {
     let node: ServerNode
     var index: Int = 0
     let appearance: AppearanceSettings

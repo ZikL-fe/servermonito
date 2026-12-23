@@ -41,6 +41,8 @@ private enum InteractivePopAssociatedKeys {
 }
 
 private final class InteractivePopEnablerViewController: UIViewController {
+    private weak var configuredNav: UINavigationController?
+
     override func didMove(toParent parent: UIViewController?) {
         super.didMove(toParent: parent)
         configureNavigationController()
@@ -56,13 +58,15 @@ private final class InteractivePopEnablerViewController: UIViewController {
         configureNavigationController()
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        configureNavigationController()
-    }
-
     func configureNavigationController() {
         guard let nav = findNavigationController() else { return }
+        if configuredNav === nav,
+           let popGesture = nav.interactivePopGestureRecognizer,
+           popGesture.delegate != nil,
+           popGesture.isEnabled {
+            return
+        }
+        configuredNav = nav
         let delegate: InteractivePopGestureDelegate
         if let existing = objc_getAssociatedObject(nav, &InteractivePopAssociatedKeys.delegateKey) as? InteractivePopGestureDelegate {
             delegate = existing

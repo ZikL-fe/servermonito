@@ -161,11 +161,7 @@ struct VnStatTrafficView: View {
             errorMessage = "未找到所属面板配置"
             return
         }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             summary = try await adapter.fetchVnStat(node: node, secrets: secrets)
@@ -178,11 +174,7 @@ struct VnStatTrafficView: View {
         isInstalling = true
         defer { isInstalling = false }
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         let installCmd = "apt-get update && apt-get install -y vnstat || yum install -y epel-release && yum install -y vnstat || apk add vnstat; systemctl enable --now vnstat || true"
         _ = try? await adapter.executeCommand(node: node, command: installCmd, secrets: secrets)
@@ -316,11 +308,7 @@ struct ProcessManagerView: View {
             errorMessage = "未找到所属面板配置"
             return
         }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             processes = try await adapter.fetchProcesses(node: node, secrets: secrets)
@@ -331,11 +319,7 @@ struct ProcessManagerView: View {
 
     private func terminate(pid: Int) async {
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         try? await adapter.killProcess(node: node, pid: pid, secrets: secrets)
         await load()
@@ -606,7 +590,7 @@ struct DockerManagerView: View {
                         }
                     }
                     .scrollContentBackground(isEmbeddedInTab ? .hidden : .automatic)
-                    .contentMargins(.bottom, isEmbeddedInTab ? 90 : 16, for: .scrollContent)
+                    .contentMargins(.bottom, 16, for: .scrollContent)
                 }
             }
         }
@@ -620,11 +604,7 @@ struct DockerManagerView: View {
             errorMessage = "未找到所属面板配置"
             return
         }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             overview = try await adapter.fetchDockerOverview(node: node, secrets: secrets)
@@ -635,11 +615,7 @@ struct DockerManagerView: View {
 
     private func act(_ id: String, _ action: DockerContainerAction) async {
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         try? await adapter.performDockerAction(node: node, containerID: id, action: action, secrets: secrets)
         await load()
@@ -647,11 +623,7 @@ struct DockerManagerView: View {
 
     private func viewLogs(_ container: DockerContainerInfo) async {
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         logsTitle = "\(container.name) 日志"
         logsText = (try? await adapter.fetchDockerLogs(node: node, containerID: container.id, tail: 200, secrets: secrets)) ?? "无法获取日志"

@@ -302,11 +302,7 @@ struct NodeConfigView: View {
         isLoadingRemote = true
         defer { isLoadingRemote = false }
 
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         if let remoteBilling = try? await adapter.fetchNodeConfig(node: node, secrets: secrets) {
             loadFromBilling(remoteBilling)
@@ -460,11 +456,7 @@ struct NodeConfigView: View {
             appState.saveToDisk()
         }
 
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             try await adapter.updateNodeConfig(node: node, billing: updatedBilling, secrets: secrets)

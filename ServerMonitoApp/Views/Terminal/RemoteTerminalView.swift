@@ -137,10 +137,10 @@ struct RemoteTerminalView: View {
                 )
             }
 
-            // Bottom Floating Accessory Keyboard Toolbar (Matches Poster 4)
+            // Bottom Floating Accessory Keyboard Toolbar
             terminalAccessoryToolbar
                 .padding(.horizontal, 12)
-                .padding(.bottom, 76)
+                .padding(.bottom, 8)
         }
         .onAppear {
             if session == nil && !isConnecting && errorMessage == nil {
@@ -532,9 +532,13 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             if !session.transcriptBuffer.isEmpty {
                 uiView.feed(byteArray: ArraySlice(session.transcriptBuffer))
             }
-        }
-        session.onLiveBytes = { [weak uiView] data in
-            uiView?.feed(byteArray: ArraySlice(data))
+            session.onLiveBytes = { [weak uiView] data in
+                uiView?.feed(byteArray: ArraySlice(data))
+            }
+        } else if session.onLiveBytes == nil {
+            session.onLiveBytes = { [weak uiView] data in
+                uiView?.feed(byteArray: ArraySlice(data))
+            }
         }
     }
 
@@ -724,7 +728,7 @@ private struct TerminalSnippetsSheet: View {
         var log = ""
         for node in appState.allNodes where node.isOnline && node.capabilities.supportsTerminal {
             guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { continue }
-            let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+            let adapter = appState.adapter(for: panel)
             let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
             log += "=== \(node.name) ===\n"
             do {

@@ -1199,103 +1199,447 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         }
     }
 
-    // MARK: - Remote Files (RPC2 + HTTP Streaming)
+    // MARK: - Remote Files (RPC2 + HTTP Streaming + Exec Fallback)
 
-    public func listFiles(node: ServerNode, path: String, secrets: PanelSecrets?) async throws -> [RemoteFileItem] {
-        let normalized = RemotePathHelper.normalize(path)
-        let res = try await callRPC2(
-            method: "admin:fileList",
-            params: ["uuid": node.remoteID, "path": normalized],
-            secrets: secrets
-        )
-        let entries: [[String: Any]]
-        if let arr = res as? [[String: Any]] {
-            entries = arr
-        } else if let dict = res as? [String: Any], let arr = (dict["entries"] as? [[String: Any]]) ?? (dict["files"] as? [[String: Any]]) {
-            entries = arr
-        } else {
-            entries = []
+    private func shouldFallbackToExec(for error: Error) -> Bool {
+        if case PanelAdapterError.unsupportedOperation = error {
+            return true
         }
+        if case PanelAdapterError.serverError(let msg) = error {
+            let lower = msg.lowercased()
+            return lower.contains("404")
+                || lower.contains("405")
+                || lower.contains("501")
+                || lower.contains("not found")
+                || lower.contains("not allowed")
+                || lower.contains("not implemented")
+        }
+        return false
+    }
 
-        let items = entries.compactMap { item -> RemoteFileItem? in
-            guard let name = item["name"] as? String, !name.isEmpty, name != ".", name != ".." else { return nil }
-            let isDir = (item["is_dir"] as? Bool) ?? (item["isDir"] as? Bool) ?? ((item["type"] as? String) == "dir")
-            let size = (item["size"] as? NSNumber)?.int64Value ?? 0
-            let modStr = (item["mod_time"] as? String) ?? (item["modified_at"] as? String) ?? ""
-            let modDate = Self.parseISO8601(modStr)
-            let perm = (item["mode"] as? String) ?? (item["permissions"] as? String) ?? ""
-            return RemoteFileItem(
+    static func shellEscape(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func powerShellEscape(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+    }
+
+    private static func windowsPath(from unixStylePath: String) -> String {
+        let trimmed = unixStylePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "/" {
+            return "C:\\"
+        }
+        var path = trimmed
+        if path.hasPrefix("/") {
+            let dropSlash = String(path.dropFirst())
+            if dropSlash.count >= 2 && dropSlash[dropSlash.index(dropSlash.startIndex, offsetBy: 1)] == ":" {
+                path = dropSlash
+            }
+        }
+        return path.replacingOccurrences(of: "/", with: "\\")
+    }
+
+    static func parseShellDirectoryListing(_ output: String, basePath: String) -> [RemoteFileItem] {
+        let normalizedBase = RemotePathHelper.normalize(basePath)
+        var items: [RemoteFileItem] = []
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .newlines)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("total ") { continue }
+
+            // Require a standard ls mode string (e.g. drwxr-xr-x, -rw-r--r--, lrwxrwxrwx)
+            guard let firstChar = trimmed.first,
+                  ["-", "d", "l", "c", "b", "p", "s"].contains(firstChar),
+                  trimmed.count >= 10 else {
+                continue
+            }
+
+            // Scan 8 whitespace-separated columns (or 9 for device nodes with major, minor)
+            // so filenames containing spaces or tabs are preserved verbatim.
+            var tokens: [Substring] = []
+            var idx = trimmed.startIndex
+            var nameStartIndex: String.Index?
+
+            while idx < trimmed.endIndex {
+                while idx < trimmed.endIndex && trimmed[idx].isWhitespace {
+                    idx = trimmed.index(after: idx)
+                }
+                guard idx < trimmed.endIndex else { break }
+                let tokenStart = idx
+                while idx < trimmed.endIndex && !trimmed[idx].isWhitespace {
+                    idx = trimmed.index(after: idx)
+                }
+                let token = trimmed[tokenStart..<idx]
+                tokens.append(token)
+
+                let targetCount = (tokens.count > 4 && tokens[4].hasSuffix(",")) ? 9 : 8
+                if tokens.count == targetCount {
+                    while idx < trimmed.endIndex && trimmed[idx].isWhitespace {
+                        idx = trimmed.index(after: idx)
+                    }
+                    nameStartIndex = idx
+                    break
+                }
+            }
+
+            guard let startIdx = nameStartIndex, startIdx < trimmed.endIndex else { continue }
+            var rawName = String(trimmed[startIdx...])
+            let perms = String(tokens[0])
+            let isDir = perms.hasPrefix("d")
+            let isSymlink = perms.hasPrefix("l")
+            if isSymlink, let arrowRange = rawName.range(of: " -> ") {
+                rawName = String(rawName[..<arrowRange.lowerBound])
+            }
+            let name = rawName.trimmingCharacters(in: .newlines)
+            if name.isEmpty || name == "." || name == ".." { continue }
+
+            let isDevice = tokens.count > 4 && tokens[4].hasSuffix(",")
+            let size = isDevice ? 0 : (Int64(tokens[4]) ?? 0)
+            let owner = tokens.count > 2 ? String(tokens[2]) : ""
+
+            var modifiedAt: Date?
+            if !isDevice && tokens.count >= 8 {
+                let dateToken = String(tokens[5])
+                let timeToken = String(tokens[6])
+                let tzToken = String(tokens[7])
+                if dateToken.contains("-") && timeToken.contains(":") {
+                    let isoCandidate = "\(dateToken)T\(timeToken)\(tzToken == "+0000" || tzToken == "-0000" ? "Z" : tzToken)"
+                    modifiedAt = Self.parseISO8601(isoCandidate)
+                }
+            }
+
+            items.append(RemoteFileItem(
                 name: name,
-                path: RemotePathHelper.join(normalized, name),
+                path: RemotePathHelper.join(normalizedBase, name),
                 isDirectory: isDir,
-                isSymlink: (item["is_symlink"] as? Bool) ?? false,
+                isSymlink: isSymlink,
                 size: size,
-                modifiedAt: modDate,
-                permissions: perm
-            )
+                modifiedAt: modifiedAt,
+                permissions: perms,
+                owner: owner
+            ))
         }
+
         return items.sorted {
             if $0.isDirectory != $1.isDirectory { return $0.isDirectory && !$1.isDirectory }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
     }
 
+    static func parseWindowsDirectoryListing(_ output: String, basePath: String) -> [RemoteFileItem] {
+        let normalizedBase = RemotePathHelper.normalize(basePath)
+        var items: [RemoteFileItem] = []
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            let parts = line.components(separatedBy: "\t")
+            guard parts.count >= 4 else { continue }
+            let kind = parts[0].trimmingCharacters(in: .whitespaces)
+            guard kind == "D" || kind == "F" else { continue }
+            let size = Int64(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
+            let modDate = Self.parseISO8601(parts[2])
+            let name = parts[3...].joined(separator: "\t").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != ".", name != ".." else { continue }
+
+            items.append(RemoteFileItem(
+                name: name,
+                path: RemotePathHelper.join(normalizedBase, name),
+                isDirectory: kind == "D",
+                isSymlink: false,
+                size: size,
+                modifiedAt: modDate,
+                permissions: "",
+                owner: ""
+            ))
+        }
+
+        return items.sorted {
+            if $0.isDirectory != $1.isDirectory { return $0.isDirectory && !$1.isDirectory }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    public func listFiles(node: ServerNode, path: String, secrets: PanelSecrets?) async throws -> [RemoteFileItem] {
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            let normalized = RemotePathHelper.normalize(path)
+            do {
+                let res = try await callRPC2(
+                    method: "admin:fileList",
+                    params: ["uuid": node.remoteID, "path": normalized],
+                    secrets: activeSecrets
+                )
+                let entries: [[String: Any]]
+                if let arr = res as? [[String: Any]] {
+                    entries = arr
+                } else if let dict = res as? [String: Any], let arr = (dict["entries"] as? [[String: Any]]) ?? (dict["files"] as? [[String: Any]]) {
+                    entries = arr
+                } else {
+                    entries = []
+                }
+
+                let items = entries.compactMap { item -> RemoteFileItem? in
+                    guard let name = item["name"] as? String, !name.isEmpty, name != ".", name != ".." else { return nil }
+                    let isDir = (item["is_dir"] as? Bool) ?? (item["isDir"] as? Bool) ?? ((item["type"] as? String) == "dir")
+                    let size = (item["size"] as? NSNumber)?.int64Value ?? 0
+                    let modStr = (item["mod_time"] as? String) ?? (item["modified_at"] as? String) ?? ""
+                    let modDate = Self.parseISO8601(modStr)
+                    let perm = (item["mode"] as? String) ?? (item["permissions"] as? String) ?? ""
+                    return RemoteFileItem(
+                        name: name,
+                        path: RemotePathHelper.join(normalized, name),
+                        isDirectory: isDir,
+                        isSymlink: (item["is_symlink"] as? Bool) ?? false,
+                        size: size,
+                        modifiedAt: modDate,
+                        permissions: perm
+                    )
+                }
+                return items.sorted {
+                    if $0.isDirectory != $1.isDirectory { return $0.isDirectory && !$1.isDirectory }
+                    return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                }
+            } catch {
+                guard shouldFallbackToExec(for: error) else { throw error }
+                if node.osKind == .windows {
+                    let psPath = Self.powerShellEscape(Self.windowsPath(from: normalized))
+                    let psCmd = "Get-ChildItem -Force -LiteralPath \(psPath) | ForEach-Object { $t = if ($_.PSIsContainer) { 'D' } else { 'F' }; \"$t`t$($_.Length)`t$($_.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'))`t$($_.Name)\" }"
+                    let output = try await executeCommandWithSecrets(node: node, command: psCmd, secrets: activeSecrets)
+                    return Self.parseWindowsDirectoryListing(output, basePath: normalized)
+                } else {
+                    let escaped = Self.shellEscape(normalized)
+                    let cmd = "LC_ALL=C ls -la --full-time -- \(escaped) 2>/dev/null || LC_ALL=C ls -la -- \(escaped)"
+                    let output = try await executeCommandWithSecrets(node: node, command: cmd, secrets: activeSecrets)
+                    let parsed = Self.parseShellDirectoryListing(output, basePath: normalized)
+                    if parsed.isEmpty {
+                        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty && !trimmed.hasPrefix("total ") {
+                            throw PanelAdapterError.serverError(trimmed)
+                        }
+                    }
+                    return parsed
+                }
+            }
+        }
+    }
+
     public func readFile(node: ServerNode, path: String, secrets: PanelSecrets?) async throws -> Data {
-        let url = try makeURL("/api/admin/client/\(node.remoteID)/file/download", query: [
-            URLQueryItem(name: "path", value: path)
-        ])
-        let (data, _) = try await http.request(url: url, method: "GET", secrets: secrets, extraCookies: extraCookies)
-        return data
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            do {
+                let url = try makeURL("/api/admin/client/\(node.remoteID)/file/download", query: [
+                    URLQueryItem(name: "path", value: path)
+                ])
+                let (data, _) = try await http.request(url: url, method: "GET", secrets: activeSecrets, extraCookies: extraCookies)
+                return data
+            } catch {
+                guard shouldFallbackToExec(for: error) else { throw error }
+                if node.osKind == .windows {
+                    let psPath = Self.powerShellEscape(Self.windowsPath(from: path))
+                    let psCmd = "$p = \(psPath); if ((Get-Item -LiteralPath $p).Length -gt 4194304) { Write-Output '__FILE_TOO_LARGE__'; exit 1 }; [Convert]::ToBase64String([IO.File]::ReadAllBytes($p))"
+                    let output = try await executeCommandWithSecrets(node: node, command: psCmd, secrets: activeSecrets)
+                    if output.contains("__FILE_TOO_LARGE__") {
+                        throw PanelAdapterError.serverError("文件超过 4 MB，当前服务端未开启流式下载接口")
+                    }
+                    let cleaned = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let decoded = Data(base64Encoded: cleaned, options: .ignoreUnknownCharacters) else {
+                        throw PanelAdapterError.serverError(cleaned.isEmpty ? "无法读取文件内容" : cleaned)
+                    }
+                    return decoded
+                } else {
+                    let escaped = Self.shellEscape(path)
+                    let cmd = "SIZE=$(wc -c < \(escaped)) || exit 1; if [ \"$SIZE\" -gt 4194304 ]; then echo '__FILE_TOO_LARGE__'; exit 1; fi; base64 < \(escaped) | tr -d '\\r\\n'"
+                    let output = try await executeCommandWithSecrets(node: node, command: cmd, secrets: activeSecrets)
+                    if output.contains("__FILE_TOO_LARGE__") {
+                        throw PanelAdapterError.serverError("文件超过 4 MB，当前服务端未开启流式下载接口")
+                    }
+                    let cleaned = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let decoded = Data(base64Encoded: cleaned, options: .ignoreUnknownCharacters) else {
+                        throw PanelAdapterError.serverError(cleaned.isEmpty ? "无法读取文件内容" : cleaned)
+                    }
+                    return decoded
+                }
+            }
+        }
     }
 
     public func writeFile(node: ServerNode, path: String, data: Data, secrets: PanelSecrets?) async throws {
-        let url = try makeURL("/api/admin/client/\(node.remoteID)/file/upload", query: [
-            URLQueryItem(name: "path", value: path)
-        ])
-        _ = try await http.request(
-            url: url,
-            method: "POST",
-            headers: ["Content-Type": "application/octet-stream"],
-            body: data,
-            secrets: secrets,
-            extraCookies: extraCookies
-        )
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            do {
+                let url = try makeURL("/api/admin/client/\(node.remoteID)/file/upload", query: [
+                    URLQueryItem(name: "path", value: path)
+                ])
+                _ = try await http.request(
+                    url: url,
+                    method: "POST",
+                    headers: ["Content-Type": "application/octet-stream"],
+                    body: data,
+                    secrets: activeSecrets,
+                    extraCookies: extraCookies
+                )
+            } catch {
+                guard shouldFallbackToExec(for: error) else { throw error }
+                if data.count > 2 * 1024 * 1024 {
+                    throw PanelAdapterError.serverError("文件超过 2 MB，当前服务端未开启流式上传接口")
+                }
+                let b64 = data.base64EncodedString()
+                if node.osKind == .windows {
+                    let psPath = Self.powerShellEscape(Self.windowsPath(from: path))
+                    let psCmd = "[IO.File]::WriteAllBytes(\(psPath), [Convert]::FromBase64String('\(b64)'))"
+                    _ = try await executeCommandWithSecrets(node: node, command: psCmd, secrets: activeSecrets)
+                } else {
+                    let escaped = Self.shellEscape(path)
+                    let cmd = "printf '%s' '\(b64)' | base64 -d > \(escaped)"
+                    _ = try await executeCommandWithSecrets(node: node, command: cmd, secrets: activeSecrets)
+                }
+            }
+        }
     }
 
     public func createDirectory(node: ServerNode, path: String, secrets: PanelSecrets?) async throws {
-        _ = try await callRPC2(method: "admin:fileMkdir", params: ["uuid": node.remoteID, "path": path], secrets: secrets)
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            do {
+                _ = try await callRPC2(method: "admin:fileMkdir", params: ["uuid": node.remoteID, "path": path], secrets: activeSecrets)
+            } catch {
+                guard shouldFallbackToExec(for: error) else { throw error }
+                if node.osKind == .windows {
+                    let psPath = Self.powerShellEscape(Self.windowsPath(from: path))
+                    _ = try await executeCommandWithSecrets(node: node, command: "New-Item -ItemType Directory -Force -Path \(psPath) | Out-Null", secrets: activeSecrets)
+                } else {
+                    _ = try await executeCommandWithSecrets(node: node, command: "mkdir -p -- \(Self.shellEscape(path))", secrets: activeSecrets)
+                }
+            }
+        }
     }
 
     public func deletePath(node: ServerNode, path: String, isDirectory: Bool, secrets: PanelSecrets?) async throws {
-        _ = try await callRPC2(method: "admin:fileDelete", params: ["uuid": node.remoteID, "path": path], secrets: secrets)
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            do {
+                _ = try await callRPC2(method: "admin:fileDelete", params: ["uuid": node.remoteID, "path": path], secrets: activeSecrets)
+            } catch {
+                guard shouldFallbackToExec(for: error) else { throw error }
+                if node.osKind == .windows {
+                    let psPath = Self.powerShellEscape(Self.windowsPath(from: path))
+                    let cmd = isDirectory
+                        ? "Remove-Item -LiteralPath \(psPath) -Recurse -Force"
+                        : "Remove-Item -LiteralPath \(psPath) -Force"
+                    _ = try await executeCommandWithSecrets(node: node, command: cmd, secrets: activeSecrets)
+                } else {
+                    let cmd = isDirectory
+                        ? "rm -rf -- \(Self.shellEscape(path))"
+                        : "rm -f -- \(Self.shellEscape(path))"
+                    _ = try await executeCommandWithSecrets(node: node, command: cmd, secrets: activeSecrets)
+                }
+            }
+        }
     }
 
     public func movePath(node: ServerNode, from source: String, to destination: String, secrets: PanelSecrets?) async throws {
-        _ = try await callRPC2(method: "admin:fileMove", params: [
-            "uuid": node.remoteID,
-            "source": source,
-            "destination": destination
-        ], secrets: secrets)
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            do {
+                _ = try await callRPC2(method: "admin:fileMove", params: [
+                    "uuid": node.remoteID,
+                    "source": source,
+                    "destination": destination
+                ], secrets: activeSecrets)
+            } catch {
+                guard shouldFallbackToExec(for: error) else { throw error }
+                if node.osKind == .windows {
+                    let src = Self.powerShellEscape(Self.windowsPath(from: source))
+                    let dst = Self.powerShellEscape(Self.windowsPath(from: destination))
+                    _ = try await executeCommandWithSecrets(node: node, command: "Move-Item -LiteralPath \(src) -Destination \(dst) -Force", secrets: activeSecrets)
+                } else {
+                    _ = try await executeCommandWithSecrets(node: node, command: "mv -- \(Self.shellEscape(source)) \(Self.shellEscape(destination))", secrets: activeSecrets)
+                }
+            }
+        }
     }
 
     // MARK: - Remote Exec (Docker / Processes / vnStat)
 
+    static func extractExecTaskID(from any: Any) -> String? {
+        guard let dict = any as? [String: Any] else { return nil }
+        if let tid = (dict["task_id"] as? String) ?? (dict["id"] as? String), !tid.isEmpty {
+            return tid
+        }
+        if let data = dict["data"] as? [String: Any],
+           let tid = (data["task_id"] as? String) ?? (data["id"] as? String), !tid.isEmpty {
+            return tid
+        }
+        return nil
+    }
+
     public func executeCommand(node: ServerNode, command: String, secrets: PanelSecrets?) async throws -> String {
-        let execResult = try await callRPC2(
-            method: "admin:exec",
-            params: ["command": command, "clients": [node.remoteID]],
-            secrets: secrets
-        )
-        guard let dict = execResult as? [String: Any],
-              let taskID = (dict["task_id"] as? String) ?? (dict["id"] as? String) else {
+        do {
+            return try await performWithRecovery(secrets: secrets) { activeSecrets in
+                try await executeCommandWithSecrets(node: node, command: command, secrets: activeSecrets)
+            }
+        } catch let err as PanelAdapterError {
+            if panel.authMode == .guest {
+                switch err {
+                case .sessionExpired, .authenticationRequired:
+                    throw PanelAdapterError.authenticationRequired("Komari 远程命令执行需要管理员账号或 API Key")
+                default:
+                    break
+                }
+            }
+            throw err
+        }
+    }
+
+    private func executeCommandWithSecrets(node: ServerNode, command: String, secrets: PanelSecrets?) async throws -> String {
+        var resolvedTaskID: String?
+        let restURL = try makeURL("/api/admin/task/exec")
+        let restBody = try JSONSerialization.data(withJSONObject: [
+            "command": command,
+            "clients": [node.remoteID]
+        ])
+
+        do {
+            let (data, _) = try await http.request(
+                url: restURL,
+                method: "POST",
+                body: restBody,
+                secrets: secrets,
+                extraCookies: extraCookies
+            )
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let status = json["status"] as? String, status.lowercased() == "error" {
+                    let msg = (json["message"] as? String) ?? "Komari 执行命令失败"
+                    throw PanelAdapterError.serverError(msg)
+                }
+                resolvedTaskID = Self.extractExecTaskID(from: json)
+            }
+        } catch let err as PanelAdapterError {
+            switch err {
+            case .sessionExpired, .authenticationRequired, .cloudflareChallenge:
+                throw err
+            default:
+                break
+            }
+        }
+
+        if resolvedTaskID == nil {
+            let execResult = try await callRPC2(
+                method: "admin:exec",
+                params: ["command": command, "clients": [node.remoteID]],
+                secrets: secrets
+            )
+            resolvedTaskID = Self.extractExecTaskID(from: execResult)
+        }
+
+        guard let taskID = resolvedTaskID else {
             throw PanelAdapterError.serverError("Komari 未返回 task_id（请检查管理员权限或 2FA）")
         }
 
         // Poll task result for up to 25 seconds
         for _ in 0..<50 {
+            try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 500_000_000)
-            let url = try makeURL("/api/admin/task/\(taskID)/result/\(node.remoteID)")
-            if let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
+
+            let perNodeURL = try makeURL("/api/admin/task/\(taskID)/result/\(node.remoteID)")
+            if let (data, _) = try? await http.request(url: perNodeURL, secrets: secrets, extraCookies: extraCookies),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let obj = (json["data"] as? [String: Any]) ?? json
                 if let finished = obj["finished_at"] as? String, !finished.isEmpty {
@@ -1303,6 +1647,30 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 }
                 if let resultText = obj["result"] as? String, (obj["exit_code"] as? Int) != nil {
                     return resultText
+                }
+                continue
+            }
+
+            let listURL = try makeURL("/api/admin/task/\(taskID)/result")
+            if let (data, _) = try? await http.request(url: listURL, secrets: secrets, extraCookies: extraCookies),
+               let raw = try? JSONSerialization.jsonObject(with: data) {
+                let entries: [[String: Any]]
+                if let arr = raw as? [[String: Any]] {
+                    entries = arr
+                } else if let dict = raw as? [String: Any], let arr = dict["data"] as? [[String: Any]] {
+                    entries = arr
+                } else {
+                    entries = []
+                }
+                if let match = entries.first(where: {
+                    ($0["client"] as? String) == node.remoteID || ($0["uuid"] as? String) == node.remoteID
+                }) {
+                    if let finished = match["finished_at"] as? String, !finished.isEmpty {
+                        return (match["result"] as? String) ?? ""
+                    }
+                    if let resultText = match["result"] as? String, (match["exit_code"] as? Int) != nil {
+                        return resultText
+                    }
                 }
             }
         }
@@ -1558,13 +1926,50 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     // MARK: - Interactive Terminal WebSocket
 
     public func createTerminalSession(node: ServerNode, reattachID: String?, secrets: PanelSecrets?) async throws -> TerminalTransportSession {
+        var activeSecrets = latestSecrets(fallback: secrets)
+        if panel.authMode == .credentials,
+           !panel.username.isEmpty,
+           !(activeSecrets?.password ?? "").isEmpty,
+           (activeSecrets?.sessionCookie ?? "").isEmpty {
+            if let authed = try await authenticate(secrets: activeSecrets) {
+                activeSecrets = authed
+                try? await KeychainStore.shared.saveSecrets(authed, for: panel.id)
+            }
+        }
+
         var query: [URLQueryItem] = []
         if let reattachID, !reattachID.isEmpty {
             query.append(URLQueryItem(name: "request_id", value: reattachID))
             query.append(URLQueryItem(name: "client_id", value: "servermonito-ios"))
         }
         let wsURL = try makeWSURL("/api/admin/client/\(node.remoteID)/terminal", query: query)
-        return KomariTerminalSession(wsURL: wsURL, http: http, secrets: secrets, extraCookies: extraCookies)
+
+        let refreshClosure: (@Sendable () async throws -> PanelSecrets?)?
+        if panel.authMode == .credentials,
+           !panel.username.isEmpty,
+           !(activeSecrets?.password ?? "").isEmpty {
+            let panelID = panel.id
+            let fallbackSecrets = activeSecrets
+            refreshClosure = { [weak self] in
+                guard let self else { return nil }
+                let refreshed = try await self.authenticate(secrets: self.latestSecrets(fallback: fallbackSecrets))
+                if let refreshed {
+                    self.storeCachedSecrets(refreshed)
+                    try? await KeychainStore.shared.saveSecrets(refreshed, for: panelID)
+                }
+                return refreshed
+            }
+        } else {
+            refreshClosure = nil
+        }
+
+        return KomariTerminalSession(
+            wsURL: wsURL,
+            http: http,
+            secrets: activeSecrets,
+            extraCookies: extraCookies,
+            refreshSecrets: refreshClosure
+        )
     }
 
     // MARK: - Mapping Helpers
@@ -2677,68 +3082,251 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
 
 public final class KomariTerminalSession: TerminalTransportSession, @unchecked Sendable {
     public let sessionID: String
-    public var onOutput: (@Sendable (Data) -> Void)?
-    public var onStateChange: (@Sendable (TerminalTransportState) -> Void)?
+
+    private let lock = NSLock()
+    private var _onOutput: (@Sendable (Data) -> Void)?
+    private var _onStateChange: (@Sendable (TerminalTransportState) -> Void)?
+
+    public var onOutput: (@Sendable (Data) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onOutput
+        }
+        set {
+            lock.lock()
+            _onOutput = newValue
+            lock.unlock()
+        }
+    }
+
+    public var onStateChange: (@Sendable (TerminalTransportState) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onStateChange
+        }
+        set {
+            lock.lock()
+            _onStateChange = newValue
+            lock.unlock()
+        }
+    }
 
     private let wsURL: URL
     private let http: PanelHTTPClient
-    private let secrets: PanelSecrets?
     private let extraCookies: [String: String]
+    private let refreshSecrets: (@Sendable () async throws -> PanelSecrets?)?
+
+    private var currentSecrets: PanelSecrets?
     private var task: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
+    private var readyFallbackTask: Task<Void, Never>?
     private var assignedRequestID: String?
+    private var isConnectedEmitted = false
     private var pendingCols: Int = 80
     private var pendingRows: Int = 24
 
-    init(wsURL: URL, http: PanelHTTPClient, secrets: PanelSecrets?, extraCookies: [String: String]) {
+    init(
+        wsURL: URL,
+        http: PanelHTTPClient,
+        secrets: PanelSecrets?,
+        extraCookies: [String: String],
+        refreshSecrets: (@Sendable () async throws -> PanelSecrets?)? = nil
+    ) {
         self.sessionID = UUID().uuidString
         self.wsURL = wsURL
         self.http = http
-        self.secrets = secrets
+        self.currentSecrets = secrets
         self.extraCookies = extraCookies
+        self.refreshSecrets = refreshSecrets
+    }
+
+    deinit {
+        lock.lock()
+        let rt = receiveTask
+        let hb = heartbeatTask
+        let rf = readyFallbackTask
+        let ws = task
+        receiveTask = nil
+        heartbeatTask = nil
+        readyFallbackTask = nil
+        task = nil
+        lock.unlock()
+
+        rf?.cancel()
+        hb?.cancel()
+        rt?.cancel()
+        ws?.cancel(with: .goingAway, reason: nil)
+    }
+
+    static func reattachURL(base: URL, requestID: String?) -> URL {
+        guard let requestID, !requestID.isEmpty,
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        var items = comps.queryItems ?? []
+        if !items.contains(where: { $0.name == "request_id" }) {
+            items.append(URLQueryItem(name: "request_id", value: requestID))
+        }
+        if !items.contains(where: { $0.name == "client_id" }) {
+            items.append(URLQueryItem(name: "client_id", value: "servermonito-ios"))
+        }
+        comps.queryItems = items
+        return comps.url ?? base
+    }
+
+    private func emitOutput(_ data: Data) {
+        lock.lock()
+        let handler = _onOutput
+        lock.unlock()
+        handler?(data)
+    }
+
+    private func emitState(_ state: TerminalTransportState) {
+        lock.lock()
+        let handler = _onStateChange
+        lock.unlock()
+        handler?(state)
+    }
+
+    private func emitConnectedIfNeeded() {
+        let shouldEmit: (Bool, String?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            if isConnectedEmitted {
+                return (false, assignedRequestID)
+            }
+            isConnectedEmitted = true
+            let rf = readyFallbackTask
+            readyFallbackTask = nil
+            rf?.cancel()
+            return (true, assignedRequestID)
+        }()
+        if shouldEmit.0 {
+            emitState(.connected(reattachID: shouldEmit.1))
+        }
+    }
+
+    private func activeTask() -> URLSessionWebSocketTask? {
+        lock.lock()
+        defer { lock.unlock() }
+        return task
     }
 
     public func connect(cols: Int, rows: Int) async throws {
-        pendingCols = max(20, cols)
-        pendingRows = max(10, rows)
-        onStateChange?(.connecting)
+        let (reattachID, initialSecrets): (String?, PanelSecrets?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            pendingCols = max(20, cols)
+            pendingRows = max(10, rows)
+            isConnectedEmitted = false
+            readyFallbackTask?.cancel()
+            readyFallbackTask = nil
+            heartbeatTask?.cancel()
+            heartbeatTask = nil
+            receiveTask?.cancel()
+            receiveTask = nil
+            task?.cancel(with: .goingAway, reason: nil)
+            task = nil
+            return (assignedRequestID, currentSecrets)
+        }()
 
-        let wsTask = http.webSocketTask(url: wsURL, secrets: secrets, extraCookies: extraCookies)
-        self.task = wsTask
-        wsTask.resume()
+        emitState(.connecting)
 
-        receiveTask = Task { [weak self] in
+        let connectURL = Self.reattachURL(base: wsURL, requestID: reattachID)
+        let connectTimeout = min(http.effectiveTimeout, 15)
+
+        let wsTask: URLSessionWebSocketTask
+        do {
+            wsTask = try await http.openWebSocketTask(
+                url: connectURL,
+                secrets: initialSecrets,
+                extraCookies: extraCookies,
+                timeout: connectTimeout
+            )
+        } catch let err as PanelAdapterError {
+            let needsReauth: Bool
+            switch err {
+            case .sessionExpired, .authenticationRequired:
+                needsReauth = true
+            default:
+                needsReauth = false
+            }
+            if needsReauth, let refreshSecrets {
+                let refreshed = try await refreshSecrets()
+                lock.lock()
+                currentSecrets = refreshed
+                lock.unlock()
+                wsTask = try await http.openWebSocketTask(
+                    url: connectURL,
+                    secrets: refreshed,
+                    extraCookies: extraCookies,
+                    timeout: connectTimeout
+                )
+            } else {
+                emitState(.failed(err.localizedDescription))
+                throw err
+            }
+        } catch {
+            if !(error is CancellationError) {
+                emitState(.failed(error.localizedDescription))
+            }
+            throw error
+        }
+
+        let newReceiveTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
                 do {
                     let message = try await wsTask.receive()
                     switch message {
                     case .data(let data):
-                        // Binary frame = raw PTY bytes
-                        self.onOutput?(data)
+                        // Binary frame = raw PTY bytes; implicitly marks channel active on <v1.6.2 too.
+                        self.emitConnectedIfNeeded()
+                        self.emitOutput(data)
                     case .string(let text):
                         self.handleTextFrame(text)
                     @unknown default:
                         break
                     }
                 } catch {
-                    if !Task.isCancelled {
-                        self.onStateChange?(.failed(error.localizedDescription))
+                    if !Task.isCancelled && self.activeTask() === wsTask {
+                        self.emitState(.failed(error.localizedDescription))
                     }
                     break
                 }
             }
         }
 
-        heartbeatTask = Task { [weak self] in
+        let newHeartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 25_000_000_000)
-                guard let self, let task = self.task else { return }
+                guard !Task.isCancelled, let self, let active = self.activeTask(), active === wsTask else { return }
                 let hb = #"{"type":"heartbeat"}"#
-                try? await task.send(.string(hb))
+                try? await active.send(.string(hb))
             }
         }
+
+        // Komari servers prior to v1.6.2 do not emit `{"type":"ready"}` control frames.
+        // Fall back to connected state once the WebSocket stays open briefly without closing.
+        let newReadyFallbackTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, let self, self.activeTask() === wsTask else { return }
+            self.emitConnectedIfNeeded()
+        }
+
+        lock.lock()
+        self.task = wsTask
+        self.receiveTask = newReceiveTask
+        self.heartbeatTask = newHeartbeatTask
+        self.readyFallbackTask = newReadyFallbackTask
+        let targetCols = self.pendingCols
+        let targetRows = self.pendingRows
+        lock.unlock()
+
+        try? await resize(cols: targetCols, rows: targetRows)
     }
 
     private func handleTextFrame(_ text: String) {
@@ -2746,59 +3334,120 @@ public final class KomariTerminalSession: TerminalTransportSession, @unchecked S
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else {
             // Non-JSON text frames are treated as terminal output per Komari spec
+            emitConnectedIfNeeded()
             if let raw = text.data(using: .utf8) {
-                onOutput?(raw)
+                emitOutput(raw)
             }
             return
         }
 
         switch type {
         case "assigned":
+            lock.lock()
             assignedRequestID = json["request_id"] as? String
+            lock.unlock()
         case "ready":
-            onStateChange?(.connected(reattachID: assignedRequestID))
-            Task { try? await resize(cols: pendingCols, rows: pendingRows) }
+            emitConnectedIfNeeded()
+            let (cols, rows) = {
+                lock.lock()
+                defer { lock.unlock() }
+                return (pendingCols, pendingRows)
+            }()
+            Task { try? await resize(cols: cols, rows: rows) }
         case "abort":
-            onStateChange?(.suspended(reattachID: assignedRequestID))
+            let rid: String? = {
+                lock.lock()
+                defer { lock.unlock() }
+                readyFallbackTask?.cancel()
+                readyFallbackTask = nil
+                return assignedRequestID
+            }()
+            emitState(.suspended(reattachID: rid))
         case "terminate":
-            onStateChange?(.closed(reason: "远端已关闭终端会话"))
-            receiveTask?.cancel()
-            heartbeatTask?.cancel()
+            let (rt, hb, rf): (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) = {
+                lock.lock()
+                defer { lock.unlock() }
+                let rt = receiveTask
+                let hb = heartbeatTask
+                let rf = readyFallbackTask
+                receiveTask = nil
+                heartbeatTask = nil
+                readyFallbackTask = nil
+                task = nil
+                return (rt, hb, rf)
+            }()
+            rf?.cancel()
+            hb?.cancel()
+            rt?.cancel()
+            emitState(.closed(reason: "远端已关闭终端会话"))
         default:
             break
         }
     }
 
     public func sendInput(_ data: Data) async throws {
-        guard let task else { return }
+        guard let task = activeTask() else { return }
         try await task.send(.data(data))
     }
 
     public func resize(cols: Int, rows: Int) async throws {
-        pendingCols = max(20, cols)
-        pendingRows = max(10, rows)
-        guard let task else { return }
-        let payload = #"{"type":"resize","cols":\#(pendingCols),"rows":\#(pendingRows)}"#
-        try await task.send(.string(payload))
+        let (active, targetCols, targetRows): (URLSessionWebSocketTask?, Int, Int) = {
+            lock.lock()
+            defer { lock.unlock() }
+            pendingCols = max(20, cols)
+            pendingRows = max(10, rows)
+            return (task, pendingCols, pendingRows)
+        }()
+        guard let active else { return }
+        let payload = #"{"type":"resize","cols":\#(targetCols),"rows":\#(targetRows)}"#
+        try await active.send(.string(payload))
     }
 
     public func suspend() async {
         // Keep session alive via assignedRequestID for 5-min reattach
-        heartbeatTask?.cancel()
-        receiveTask?.cancel()
-        task?.cancel(with: .goingAway, reason: nil)
-        task = nil
-        onStateChange?(.suspended(reattachID: assignedRequestID))
+        let (ws, rt, hb, rf, rid): (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, String?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let ws = task
+            let rt = receiveTask
+            let hb = heartbeatTask
+            let rf = readyFallbackTask
+            task = nil
+            receiveTask = nil
+            heartbeatTask = nil
+            readyFallbackTask = nil
+            isConnectedEmitted = false
+            return (ws, rt, hb, rf, assignedRequestID)
+        }()
+        rf?.cancel()
+        hb?.cancel()
+        rt?.cancel()
+        ws?.cancel(with: .goingAway, reason: nil)
+        emitState(.suspended(reattachID: rid))
     }
 
     public func disconnect() async {
-        if let task {
-            try? await task.send(.string(#"{"type":"terminate"}"#))
+        let (ws, rt, hb, rf): (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let ws = task
+            let rt = receiveTask
+            let hb = heartbeatTask
+            let rf = readyFallbackTask
+            task = nil
+            receiveTask = nil
+            heartbeatTask = nil
+            readyFallbackTask = nil
+            isConnectedEmitted = false
+            return (ws, rt, hb, rf)
+        }()
+        rf?.cancel()
+        hb?.cancel()
+        rt?.cancel()
+        if let ws {
+            try? await ws.send(.string(#"{"type":"terminate"}"#))
+            ws.cancel(with: .normalClosure, reason: nil)
         }
-        heartbeatTask?.cancel()
-        receiveTask?.cancel()
-        task?.cancel(with: .normalClosure, reason: nil)
-        task = nil
-        onStateChange?(.closed(reason: "已断开"))
+        emitState(.closed(reason: "已断开"))
     }
 }

@@ -10,7 +10,9 @@ struct RemoteFilesView: View {
     @State private var currentPath: String = "/"
     @State private var items: [RemoteFileItem] = []
     @State private var isLoading = false
+    @State private var isOpeningFile = false
     @State private var errorMessage: String?
+    @State private var operationErrorMessage: String?
     @State private var viewMode: FileViewMode = .list
 
     // Editors / Previews / Modals
@@ -156,7 +158,7 @@ struct RemoteFilesView: View {
                             }
                         }
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 92)
+                        .padding(.bottom, 16)
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 12)], spacing: 14) {
                             ForEach(items) { item in
@@ -164,10 +166,24 @@ struct RemoteFilesView: View {
                             }
                         }
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 92)
+                        .padding(.bottom, 16)
                     }
                 }
                 .refreshable { await loadDirectory() }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if isOpeningFile {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在读取文件...")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .serverMonitoPillGlass()
+                .padding(.bottom, 12)
             }
         }
         .onAppear {
@@ -284,6 +300,11 @@ struct RemoteFilesView: View {
             if let exportedFileURL {
                 ShareActivityView(activityItems: [exportedFileURL])
             }
+        }
+        .alert("操作失败", isPresented: Binding(get: { operationErrorMessage != nil }, set: { if !$0 { operationErrorMessage = nil } })) {
+            Button("确定", role: .cancel) { operationErrorMessage = nil }
+        } message: {
+            Text(operationErrorMessage ?? "")
         }
     }
 
@@ -425,7 +446,7 @@ struct RemoteFilesView: View {
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else {
             throw PanelAdapterError.invalidURL
         }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         return try await work(adapter, secrets)
     }
@@ -477,6 +498,8 @@ struct RemoteFilesView: View {
     }
 
     private func openTextEditor(_ item: RemoteFileItem) async {
+        isOpeningFile = true
+        defer { isOpeningFile = false }
         do {
             let data = try await withAdapter { adapter, secrets in
                 try await adapter.readFile(node: node, path: item.path, secrets: secrets)
@@ -484,11 +507,13 @@ struct RemoteFilesView: View {
             editorText = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
             editingFile = item
         } catch {
-            errorMessage = error.localizedDescription
+            operationErrorMessage = error.localizedDescription
         }
     }
 
     private func openImagePreview(_ item: RemoteFileItem) async {
+        isOpeningFile = true
+        defer { isOpeningFile = false }
         do {
             let data = try await withAdapter { adapter, secrets in
                 try await adapter.readFile(node: node, path: item.path, secrets: secrets)
@@ -496,9 +521,11 @@ struct RemoteFilesView: View {
             if let img = UIImage(data: data) {
                 previewImageTitle = item.name
                 previewImage = img
+            } else {
+                operationErrorMessage = "无法解码图片文件"
             }
         } catch {
-            errorMessage = error.localizedDescription
+            operationErrorMessage = error.localizedDescription
         }
     }
 
@@ -513,7 +540,7 @@ struct RemoteFilesView: View {
             editingFile = nil
             await loadDirectory()
         } catch {
-            errorMessage = error.localizedDescription
+            operationErrorMessage = error.localizedDescription
         }
     }
 
@@ -521,38 +548,54 @@ struct RemoteFilesView: View {
         let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         let path = RemotePathHelper.join(currentPath, name)
-        try? await withAdapter { adapter, secrets in
-            try await adapter.createDirectory(node: node, path: path, secrets: secrets)
+        do {
+            try await withAdapter { adapter, secrets in
+                try await adapter.createDirectory(node: node, path: path, secrets: secrets)
+            }
+            await loadDirectory()
+        } catch {
+            operationErrorMessage = error.localizedDescription
         }
-        await loadDirectory()
     }
 
     private func renameItem(_ item: RemoteFileItem, newName: String) async {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let dest = RemotePathHelper.join(RemotePathHelper.parent(of: item.path), trimmed)
-        try? await withAdapter { adapter, secrets in
-            try await adapter.movePath(node: node, from: item.path, to: dest, secrets: secrets)
+        do {
+            try await withAdapter { adapter, secrets in
+                try await adapter.movePath(node: node, from: item.path, to: dest, secrets: secrets)
+            }
+            renamingItem = nil
+            await loadDirectory()
+        } catch {
+            operationErrorMessage = error.localizedDescription
         }
-        renamingItem = nil
-        await loadDirectory()
     }
 
     private func moveItem(_ item: RemoteFileItem, to dest: String) async {
         let trimmed = dest.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        try? await withAdapter { adapter, secrets in
-            try await adapter.movePath(node: node, from: item.path, to: trimmed, secrets: secrets)
+        do {
+            try await withAdapter { adapter, secrets in
+                try await adapter.movePath(node: node, from: item.path, to: trimmed, secrets: secrets)
+            }
+            movingItem = nil
+            await loadDirectory()
+        } catch {
+            operationErrorMessage = error.localizedDescription
         }
-        movingItem = nil
-        await loadDirectory()
     }
 
     private func deleteItem(_ item: RemoteFileItem) async {
-        try? await withAdapter { adapter, secrets in
-            try await adapter.deletePath(node: node, path: item.path, isDirectory: item.isDirectory, secrets: secrets)
+        do {
+            try await withAdapter { adapter, secrets in
+                try await adapter.deletePath(node: node, path: item.path, isDirectory: item.isDirectory, secrets: secrets)
+            }
+            await loadDirectory()
+        } catch {
+            operationErrorMessage = error.localizedDescription
         }
-        await loadDirectory()
     }
 
     private func handleIncomingUpload(name: String, data: Data) {
@@ -575,13 +618,19 @@ struct RemoteFilesView: View {
         } else {
             targetPath = RemotePathHelper.join(currentPath, name)
         }
-        try? await withAdapter { adapter, secrets in
-            try await adapter.writeFile(node: node, path: targetPath, data: data, secrets: secrets)
+        do {
+            try await withAdapter { adapter, secrets in
+                try await adapter.writeFile(node: node, path: targetPath, data: data, secrets: secrets)
+            }
+            await loadDirectory()
+        } catch {
+            operationErrorMessage = error.localizedDescription
         }
-        await loadDirectory()
     }
 
     private func downloadAndExport(_ item: RemoteFileItem) async {
+        isOpeningFile = true
+        defer { isOpeningFile = false }
         do {
             let data = try await withAdapter { adapter, secrets in
                 try await adapter.readFile(node: node, path: item.path, secrets: secrets)
@@ -590,7 +639,7 @@ struct RemoteFilesView: View {
             try data.write(to: tmpURL, options: .atomic)
             exportedFileURL = tmpURL
         } catch {
-            errorMessage = error.localizedDescription
+            operationErrorMessage = error.localizedDescription
         }
     }
 }

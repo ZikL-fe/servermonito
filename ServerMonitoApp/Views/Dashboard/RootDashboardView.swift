@@ -26,8 +26,8 @@ struct RootDashboardView: View {
     @State private var cloudflareTarget: CloudflareChallengeTarget?
 
     var body: some View {
-        NavigationStack {
-            TabView(selection: $activeTab) {
+        TabView(selection: $activeTab) {
+            NavigationStack {
                 nodesTabContent
                     .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
                     .overlay(alignment: .bottomTrailing) {
@@ -37,57 +37,59 @@ struct RootDashboardView: View {
                                 .padding(.bottom, 16)
                         }
                     }
-                    .tabItem {
-                        Label("节点", systemImage: "server.rack")
+                    .toolbar(.hidden, for: .navigationBar)
+                    .navigationDestination(item: $selectedNode) { node in
+                        NodeDetailContainerView(initialNode: node)
                     }
-                    .tag(DashboardRootTab.nodes)
+            }
+            .tabItem {
+                Label("节点", systemImage: "server.rack")
+            }
+            .tag(DashboardRootTab.nodes)
 
+            NavigationStack {
                 SettingsView(isEmbeddedInTab: true)
                     .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
-                    .tabItem {
-                        Label("设置", systemImage: "gearshape")
-                    }
-                    .tag(DashboardRootTab.settings)
+                    .toolbar(.hidden, for: .navigationBar)
             }
-            .toolbar(.hidden, for: .navigationBar)
-            .enableInteractivePopGesture()
-            .navigationDestination(item: $selectedNode) { node in
-                NodeDetailContainerView(initialNode: node)
+            .tabItem {
+                Label("设置", systemImage: "gearshape")
             }
-            .sheet(isPresented: $isShowingAddPanel) {
-                AddPanelSheet()
+            .tag(DashboardRootTab.settings)
+        }
+        .sheet(isPresented: $isShowingAddPanel) {
+            AddPanelSheet()
+        }
+        .sheet(isPresented: $isShowingInbox) {
+            InboxView(isModal: true)
+        }
+        .sheet(isPresented: $isShowingSortSheet) {
+            ServerOrderEditorSheet(initialPanelID: appState.selectedPanelID) { outcome in
+                presentSortOutcomeBanner(outcome)
             }
-            .sheet(isPresented: $isShowingInbox) {
-                InboxView(isModal: true)
-            }
-            .sheet(isPresented: $isShowingSortSheet) {
-                ServerOrderEditorSheet(initialPanelID: appState.selectedPanelID) { outcome in
-                    presentSortOutcomeBanner(outcome)
+        }
+        .sheet(item: $cloudflareTarget) { target in
+            CloudflareChallengeSheet(
+                panelName: target.panel.name,
+                targetURL: target.url,
+                allowInsecureTLS: target.panel.allowInsecureTLS
+            ) { result in
+                Task {
+                    await appState.applyCloudflareClearance(result, for: target.panel.id)
                 }
             }
-            .sheet(item: $cloudflareTarget) { target in
-                CloudflareChallengeSheet(
-                    panelName: target.panel.name,
-                    targetURL: target.url,
-                    allowInsecureTLS: target.panel.allowInsecureTLS
-                ) { result in
-                    Task {
-                        await appState.applyCloudflareClearance(result, for: target.panel.id)
-                    }
-                }
-            }
-            .sheet(isPresented: $appState.isFloatingTerminalPresented) {
-                if let session = appState.terminalSessions.first(where: { $0.id == appState.activeTerminalSessionID }) ?? appState.terminalSessions.first {
-                    NavigationStack {
-                        RemoteTerminalView(node: session.node)
-                            .toolbar {
-                                ToolbarItem(placement: .topBarTrailing) {
-                                    Button("收起") {
-                                        appState.isFloatingTerminalPresented = false
-                                    }
+        }
+        .sheet(isPresented: $appState.isFloatingTerminalPresented) {
+            if let session = appState.terminalSessions.first(where: { $0.id == appState.activeTerminalSessionID }) ?? appState.terminalSessions.first {
+                NavigationStack {
+                    RemoteTerminalView(node: session.node)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("收起") {
+                                    appState.isFloatingTerminalPresented = false
                                 }
                             }
-                    }
+                        }
                 }
             }
         }
@@ -439,6 +441,7 @@ struct RootDashboardView: View {
                         connectionState: appState.connectionStates[node.panelId] ?? .idle,
                         hasInitialTelemetry: appState.hasReceivedInitialTelemetry(for: node.panelId)
                     )
+                    .equatable()
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
