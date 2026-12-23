@@ -271,6 +271,263 @@ public struct RealOSIconView: View {
     }
 }
 
+// MARK: - CPU Vendor Icon Catalog & View
+
+public enum CPUVendor: String, Sendable, CaseIterable, Equatable {
+    case intel
+    case amd
+    case apple
+    case arm
+    case hygon
+    case loongson
+    case generic
+
+    public var displayName: String {
+        switch self {
+        case .intel: return "Intel"
+        case .amd: return "AMD"
+        case .apple: return "Apple"
+        case .arm: return "ARM"
+        case .hygon: return "Hygon 海光"
+        case .loongson: return "Loongson 龙芯"
+        case .generic: return "CPU"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .intel: return "intel."
+        case .amd: return "AMD"
+        case .apple: return "Apple"
+        case .arm: return "ARM"
+        case .hygon: return "海光"
+        case .loongson: return "龙芯"
+        case .generic: return "CPU"
+        }
+    }
+
+    public var accentHex: String {
+        switch self {
+        case .intel: return "#0068B5"
+        case .amd: return "#DC2626"
+        case .apple: return "#374151"
+        case .arm: return "#0077B6"
+        case .hygon: return "#C2410C"
+        case .loongson: return "#1D4ED8"
+        case .generic: return "#0284C7"
+        }
+    }
+
+    public var darkAccentHex: String {
+        switch self {
+        case .intel: return "#38BDF8"
+        case .amd: return "#F87171"
+        case .apple: return "#E5E7EB"
+        case .arm: return "#38BDF8"
+        case .hygon: return "#FB923C"
+        case .loongson: return "#60A5FA"
+        case .generic: return "#94A3B8"
+        }
+    }
+}
+
+public enum CPUVendorCatalog {
+    public static func resolve(cpuName: String, arch: String = "") -> CPUVendor {
+        let lower = cpuName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let archLower = arch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if lower.contains("intel")
+            || lower.contains("xeon")
+            || lower.contains("celeron")
+            || lower.contains("pentium")
+            || lower.contains("core i") {
+            return .intel
+        }
+        if lower.contains("amd")
+            || lower.contains("epyc")
+            || lower.contains("ryzen")
+            || lower.contains("athlon")
+            || lower.contains("opteron") {
+            return .amd
+        }
+        if lower.contains("hygon") || lower.contains("海光") {
+            return .hygon
+        }
+        if lower.contains("loongson") || lower.contains("loongarch") || lower.contains("龙芯") {
+            return .loongson
+        }
+        if lower.contains("apple")
+            || lower.hasPrefix("m1")
+            || lower.hasPrefix("m2")
+            || lower.hasPrefix("m3")
+            || lower.hasPrefix("m4") {
+            return .apple
+        }
+        if lower.contains("arm")
+            || lower.contains("ampere")
+            || lower.contains("neoverse")
+            || lower.contains("kunpeng")
+            || lower.contains("鲲鹏")
+            || lower.contains("cortex")
+            || lower.contains("snapdragon")
+            || lower.contains("aarch64")
+            || archLower.contains("arm")
+            || archLower.contains("aarch64") {
+            return .arm
+        }
+        return .generic
+    }
+}
+
+private struct AMDArrowMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.38, y: rect.midY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+public struct CPUVendorIconView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let cpuName: String
+    public var arch: String = ""
+    public var size: CGFloat = 24
+
+    public init(cpuName: String, arch: String = "", size: CGFloat = 24) {
+        self.cpuName = cpuName
+        self.arch = arch
+        self.size = size
+    }
+
+    private var cornerRadius: CGFloat {
+        (size * 0.28).rounded()
+    }
+
+    public var body: some View {
+        let vendor = CPUVendorCatalog.resolve(cpuName: cpuName, arch: arch)
+        ZStack {
+            switch vendor {
+            case .intel:
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#0A84D8"), Color(hex: "#0068B5")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Text("intel.")
+                    .font(.system(size: size * 0.30, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .padding(.horizontal, size * 0.05)
+
+            case .amd:
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#2A3140"), Color(hex: "#111827")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                HStack(spacing: size * 0.045) {
+                    AMDArrowMark()
+                        .fill(Color(hex: "#F43F5E"))
+                        .frame(width: size * 0.17, height: size * 0.26)
+                    Text("AMD")
+                        .font(.system(size: size * 0.31, weight: .black, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                }
+                .padding(.horizontal, size * 0.04)
+
+            case .apple:
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#3A3A3C"), Color(hex: "#111113")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: "apple.logo")
+                    .font(.system(size: size * 0.46, weight: .semibold))
+                    .foregroundStyle(.white)
+
+            case .arm:
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#00A3E0"), Color(hex: "#0077B6")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Text("ARM")
+                    .font(.system(size: size * 0.30, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                    .padding(.horizontal, size * 0.04)
+
+            case .hygon:
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#E11D48"), Color(hex: "#9F1239")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Text("海光")
+                    .font(.system(size: size * 0.30, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+
+            case .loongson:
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#2563EB"), Color(hex: "#1E3A8A")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Text("龙芯")
+                    .font(.system(size: size * 0.30, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+
+            case .generic:
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(hex: "#3B82F6").opacity(0.16))
+                Image(systemName: "cpu")
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(Color(hex: colorScheme == .dark ? "#38BDF8" : "#0284C7"))
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(
+                    Color.white.opacity(vendor == .generic ? 0.0 : 0.18),
+                    lineWidth: max(0.6, size * 0.025)
+                )
+        )
+        .accessibilityLabel(vendor.displayName)
+    }
+}
+
 // MARK: - Real Country Flag Icon Catalog & View
 
 public enum RealFlagIconCatalog {

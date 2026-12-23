@@ -21,11 +21,28 @@ struct NodeOverviewView: View {
     @State private var hasAttemptedProcessLoad: Bool = false
     @State private var processLoadError: String?
     @State private var activeToolSheet: ToolSheet?
+    @State private var selectedSection: OverviewSection = .overview
 
     enum ProcessSortTab: String, CaseIterable, Identifiable {
         case cpu = "CPU"
         case mem = "MEM"
         var id: String { rawValue }
+    }
+
+    enum OverviewSection: String, CaseIterable, Identifiable {
+        case overview = "概览"
+        case network = "网络"
+        case processes = "进程"
+
+        var id: String { rawValue }
+
+        var icon: String {
+            switch self {
+            case .overview: return "square.grid.2x2"
+            case .network: return "network"
+            case .processes: return "list.bullet"
+            }
+        }
     }
 
     enum ToolSheet: String, Identifiable {
@@ -68,7 +85,7 @@ struct NodeOverviewView: View {
         return node.pingTasks
     }
 
-    private var sortedTopProcesses: [ProcessInfoItem] {
+    private func sortedProcesses(limit: Int) -> [ProcessInfoItem] {
         let sorted: [ProcessInfoItem]
         switch processSortTab {
         case .cpu:
@@ -76,55 +93,54 @@ struct NodeOverviewView: View {
         case .mem:
             sorted = processes.sorted { $0.memoryBytes > $1.memoryBytes }
         }
-        return Array(sorted.prefix(5))
+        return Array(sorted.prefix(limit))
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 14) {
-                hardwareSummaryCard
+        VStack(spacing: 0) {
+            overviewSectionBar
+                .nodeDetailCard(
+                    cornerRadius: 22,
+                    isDarkSurface: isDarkCardSurface,
+                    isGlass: appState.appearance.enableLiquidGlass
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, topInsetPadding)
+                .padding(.bottom, 10)
 
-                if node.billing.trafficLimitBytes > 0 {
-                    trafficQuotaCard
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("overview-scroll-top")
+                        sectionContent
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 2)
+                    .padding(.bottom, 24)
                 }
-
-                timeRangeSelectorBar
-                resourceMetricsGrid
-                if shouldShowLoadAverageCard {
-                    loadAverageChartCard
+                .refreshable {
+                    await onRefresh()
+                    if selectedSection == .processes {
+                        await loadProcesses(showSkeleton: false)
+                    }
                 }
-                networkRateChartCard
-                if appState.appearance.showPingAndLoss {
-                    pingLatencyLossCard
-                }
-                inlineProcessesCard
-
-                if node.capabilities.supportsVnStat && appState.appearance.enableTrafficStatsCard {
-                    vnStatQuickCard
+                .onChange(of: selectedSection) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("overview-scroll-top", anchor: .top)
+                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, topInsetPadding)
-            .padding(.bottom, 24)
         }
-        .refreshable {
-            await onRefresh()
-            await loadProcesses(showSkeleton: false)
-        }
-        .task(id: "\(node.id)-\(node.isOnline)") {
-            if isVisible {
-                await loadProcesses(showSkeleton: true)
-            }
+        .task(id: "\(node.id)-\(node.isOnline)-\(isVisible)-\(selectedSection.rawValue)") {
+            guard isVisible, selectedSection == .processes else { return }
+            await loadProcesses(showSkeleton: !hasAttemptedProcessLoad)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
                 if Task.isCancelled { break }
-                guard isVisible else { continue }
+                guard isVisible, selectedSection == .processes else { continue }
                 await loadProcesses(showSkeleton: false)
-            }
-        }
-        .onChange(of: isVisible) { _, visible in
-            if visible && !hasAttemptedProcessLoad {
-                Task { await loadProcesses(showSkeleton: true) }
             }
         }
         .task(id: "\(node.id)-\(selectedRange.rawValue)") {
@@ -159,6 +175,96 @@ struct NodeOverviewView: View {
         }
     }
 
+    private var overviewSectionBar: some View {
+        HStack(spacing: 4) {
+            ForEach(OverviewSection.allCases) { section in
+                let isSelected = selectedSection == section
+                Button {
+                    guard selectedSection != section else { return }
+                    withAnimation(.snappy(duration: 0.2)) {
+                        selectedSection = section
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: section.icon)
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(section.rawValue)
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .foregroundStyle(
+                        isSelected
+                            ? (isDarkCardSurface ? Color(hex: "#0F172A") : Color.white)
+                            : cardSecondaryText
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        isSelected
+                            ? (isDarkCardSurface ? Color.white : Color(hex: "#3B82F6"))
+                            : Color.clear,
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(
+            isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.06),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.05),
+                    lineWidth: 0.7
+                )
+        )
+    }
+
+    @ViewBuilder
+    private var sectionContent: some View {
+        switch selectedSection {
+        case .overview:
+            overviewSectionContent
+        case .network:
+            networkSectionContent
+        case .processes:
+            processesSectionContent
+        }
+    }
+
+    @ViewBuilder
+    private var overviewSectionContent: some View {
+        hardwareSummaryCard
+        if node.billing.trafficLimitBytes > 0 {
+            trafficQuotaCard
+        }
+        timeRangeSelectorBar
+        resourceMetricsGrid
+        if shouldShowLoadAverageCard {
+            loadAverageChartCard
+        }
+    }
+
+    @ViewBuilder
+    private var networkSectionContent: some View {
+        timeRangeSelectorBar
+        networkRateChartCard
+        if appState.appearance.showPingAndLoss {
+            pingLatencyLossCard
+        }
+        if node.capabilities.supportsVnStat && appState.appearance.enableTrafficStatsCard {
+            vnStatQuickCard
+        }
+    }
+
+    @ViewBuilder
+    private var processesSectionContent: some View {
+        inlineProcessesCard(limit: 25)
+    }
+
     // MARK: - 1. Hardware & System Summary Card (IMG_0150)
 
     private var hardwareSummaryCard: some View {
@@ -184,7 +290,13 @@ struct NodeOverviewView: View {
                 icon: "cpu",
                 label: "处理器",
                 value: node.cpuName,
-                iconColor: Color(hex: "#38BDF8"),
+                customIcon: AnyView(
+                    CPUVendorIconView(
+                        cpuName: node.cpuName,
+                        arch: node.arch,
+                        size: 20
+                    )
+                ),
                 isDarkSurface: isDarkCardSurface,
                 allowShrink: false
             )
@@ -920,7 +1032,6 @@ struct NodeOverviewView: View {
         load5: Double,
         load15: Double
     ) -> some View {
-        let cpuTint = Color(hex: "#38BDF8")
         let cpuTemp = node.metrics.temperatureCelsius
         let showsTemperature = !isHistoricalMode
             && appState.appearance.showCPUTemperature
@@ -928,7 +1039,7 @@ struct NodeOverviewView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                MetricIconBadge(systemName: "cpu", tint: cpuTint, size: 32)
+                CPUVendorIconView(cpuName: node.cpuName, arch: node.arch, size: 32)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(isHistoricalMode ? "CPU 使用率均值" : "CPU 使用率")
                         .font(.system(size: 15.5, weight: .semibold))
@@ -972,11 +1083,11 @@ struct NodeOverviewView: View {
                 Spacer(minLength: 8)
                 Text(vendorShortName)
                     .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(isDarkCardSurface ? Color(hex: "#94A3B8") : Color(hex: "#0284C7"))
+                    .foregroundStyle(cpuVendorAccent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(
-                        (isDarkCardSurface ? Color.white.opacity(0.08) : Color(hex: "#0284C7").opacity(0.10)),
+                        cpuVendorAccent.opacity(isDarkCardSurface ? 0.16 : 0.10),
                         in: Capsule()
                     )
                     .lineLimit(1)
@@ -1361,13 +1472,19 @@ struct NodeOverviewView: View {
         .nodeDetailCard(cornerRadius: 22, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
     }
 
+    private var cpuVendor: CPUVendor {
+        CPUVendorCatalog.resolve(cpuName: node.cpuName, arch: node.arch)
+    }
+
+    private var cpuVendorAccent: Color {
+        Color(hex: isDarkCardSurface ? cpuVendor.darkAccentHex : cpuVendor.accentHex)
+    }
+
     private var vendorShortName: String {
-        let lower = node.cpuName.lowercased()
-        if lower.contains("intel") { return "intel." }
-        if lower.contains("amd") || lower.contains("epyc") || lower.contains("ryzen") { return "AMD" }
-        if lower.contains("apple") { return "Apple" }
-        if lower.contains("arm") || lower.contains("ampere") || lower.contains("neoverse") { return "ARM" }
-        return node.arch
+        if cpuVendor == .generic {
+            return node.arch.isEmpty ? "CPU" : node.arch
+        }
+        return cpuVendor.shortLabel
     }
 
     // MARK: - 5. Live Upload / Download Speed Chart (IMG_0151)
@@ -1570,15 +1687,24 @@ struct NodeOverviewView: View {
 
     // MARK: - 6. Inline Process Card (IMG_0151: CPU|MEM Toggle + 全部 + Top 5 / Skeletons)
 
-    private var inlineProcessesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private func inlineProcessesCard(limit: Int = 5) -> some View {
+        let topProcesses = sortedProcesses(limit: limit)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 HStack(spacing: 10) {
                     MetricIconBadge(systemName: "list.bullet", tint: Color(hex: "#60A5FA"), size: 32)
-                    Text("进程")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(cardPrimaryText)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("进程")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(cardPrimaryText)
+                            .lineLimit(1)
+                        if limit > 5, !processes.isEmpty {
+                            Text("共 \(processes.count) 个")
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(cardSecondaryText)
+                                .lineLimit(1)
+                        }
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -1685,7 +1811,7 @@ struct NodeOverviewView: View {
                     .fixedSize()
                 }
                 .padding(.vertical, 6)
-            } else if sortedTopProcesses.isEmpty {
+            } else if topProcesses.isEmpty {
                 HStack {
                     Text("暂无进程数据")
                         .font(.system(size: 13))
@@ -1700,7 +1826,7 @@ struct NodeOverviewView: View {
                 .padding(.vertical, 6)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(sortedTopProcesses.enumerated()), id: \.element.id) { index, proc in
+                    ForEach(Array(topProcesses.enumerated()), id: \.element.id) { index, proc in
                         Button {
                             activeToolSheet = .processes
                         } label: {
@@ -1747,7 +1873,7 @@ struct NodeOverviewView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if index < sortedTopProcesses.count - 1 {
+                        if index < topProcesses.count - 1 {
                             Divider()
                                 .opacity(isDarkCardSurface ? 0.25 : 0.5)
                         }

@@ -1168,6 +1168,19 @@ final class ServerMonitoTests: XCTestCase {
         XCTAssertEqual(RealOSIconCatalog.resolve(osName: "", osKind: .bsd)?.assetName, "os_bsd")
         XCTAssertNil(RealOSIconCatalog.resolve(osName: "", osKind: .unknown))
 
+        // CPU vendor catalog resolution
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "Intel(R) Xeon(R) Platinum 8358 CPU @ 2.60GHz"), .intel)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "AMD EPYC 7763 64-Core Processor"), .amd)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "AMD Ryzen 9 7950X"), .amd)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "Apple M3 Pro"), .apple)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "Ampere Altra Q80-30"), .arm)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "Hygon C86 7285"), .hygon)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "Loongson-3C5000"), .loongson)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "", arch: "aarch64"), .arm)
+        XCTAssertEqual(CPUVendorCatalog.resolve(cpuName: "Unknown Virtual CPU", arch: "x86_64"), .generic)
+        XCTAssertEqual(CPUVendor.intel.shortLabel, "intel.")
+        XCTAssertEqual(CPUVendor.amd.displayName, "AMD")
+
         // Flag catalog region normalization
         XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("🇭🇰"), "hk")
         XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("UK"), "gb")
