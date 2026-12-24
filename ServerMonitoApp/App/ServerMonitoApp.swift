@@ -1,9 +1,19 @@
 import SwiftUI
+import UIKit
 
 @main
 struct ServerMonitoApp: App {
-    @StateObject private var appState = AppState()
+    @StateObject private var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let state = AppState()
+        _appState = StateObject(wrappedValue: state)
+        BackgroundRefreshScheduler.register {
+            await state.refreshForBackground()
+        }
+        BackgroundRefreshScheduler.schedule()
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -11,8 +21,16 @@ struct ServerMonitoApp: App {
                 .environmentObject(appState)
                 .preferredColorScheme(appState.appearance.themeMode.colorScheme)
                 .modifier(OptionalLocaleModifier(locale: appState.appearance.appLanguage.locale))
+                .onAppear {
+                    if UIApplication.shared.applicationState == .active {
+                        appState.ensureAllStreamsRunning()
+                    }
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     appState.handleScenePhase(newPhase)
+                    if newPhase == .background {
+                        BackgroundRefreshScheduler.schedule()
+                    }
                 }
                 .alert(
                     appState.pendingHostKeyChallenge?.isChangedKey == true

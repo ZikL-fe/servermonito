@@ -31,6 +31,14 @@
 	<string>ServerMonito 需要访问局域网以连接本地服务器与监控面板。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>ServerMonito 需要访问相册以选择并上传图片到远程服务器。</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.zikl.servermonito.app.refresh</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

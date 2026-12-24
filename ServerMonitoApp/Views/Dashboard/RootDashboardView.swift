@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum DashboardRootTab: Hashable {
     case nodes
@@ -188,6 +189,33 @@ struct RootDashboardView: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
                         }
+
+                        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                            let updatedAt = latestDashboardDataUpdate
+                            let isStale = isDashboardSnapshotStale(at: timeline.date)
+                            let isRefreshing = dashboardPanelIDs.contains { appState.refreshingPanelIDs.contains($0) }
+                            HStack(spacing: 4) {
+                                if isRefreshing {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("同步中")
+                                } else if let updatedAt {
+                                    Circle()
+                                        .fill(isStale ? Color.orange : Color.green)
+                                        .frame(width: 5, height: 5)
+                                    Text(isStale ? "数据较旧" : "实时")
+                                    Text(updatedAt, style: .relative)
+                                } else {
+                                    Circle()
+                                        .fill(Color.secondary)
+                                        .frame(width: 5, height: 5)
+                                    Text("等待数据")
+                                }
+                            }
+                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(isRefreshing ? Color.blue : (isStale ? Color.orange : Color.secondary))
+                            .lineLimit(1)
+                        }
                     }
                 }
             }
@@ -321,6 +349,20 @@ struct RootDashboardView: View {
         return appState.panels.first(where: { $0.id == id })
     }
 
+    private var latestDashboardDataUpdate: Date? {
+        dashboardPanelIDs.compactMap { appState.lastDataUpdateAtByPanel[$0] }.max()
+    }
+
+    private var dashboardPanelIDs: [UUID] {
+        appState.selectedPanelID.map { [$0] } ?? appState.visiblePanels.map(\.id)
+    }
+
+    private func isDashboardSnapshotStale(at date: Date) -> Bool {
+        dashboardPanelIDs.contains {
+            AppState.isSnapshotStale(updatedAt: appState.lastDataUpdateAtByPanel[$0], now: date)
+        }
+    }
+
     private var searchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
@@ -444,7 +486,36 @@ struct RootDashboardView: View {
                     .equatable()
                 }
                 .buttonStyle(.plain)
+                .accessibilityHint("打开服务器详情，长按查看更多操作")
                 .contextMenu {
+                    Button {
+                        selectedNode = node
+                    } label: {
+                        Label("查看详情", systemImage: "server.rack")
+                    }
+                    if let panel = appState.panels.first(where: { $0.id == node.panelId }) {
+                        Button {
+                            Task { await appState.refreshPanel(panel) }
+                        } label: {
+                            Label("刷新此面板", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(appState.refreshingPanelIDs.contains(panel.id))
+                    }
+                    if !node.ipv4.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            UIPasteboard.general.string = node.ipv4
+                        } label: {
+                            Label("复制 IPv4 地址", systemImage: "doc.on.doc")
+                        }
+                    }
+                    if !node.ipv6.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            UIPasteboard.general.string = node.ipv6
+                        } label: {
+                            Label("复制 IPv6 地址", systemImage: "doc.on.doc")
+                        }
+                    }
+                    Divider()
                     Button {
                         isShowingSortSheet = true
                     } label: {

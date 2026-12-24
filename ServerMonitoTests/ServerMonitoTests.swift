@@ -424,6 +424,24 @@ final class ServerMonitoTests: XCTestCase {
     }
 
     @MainActor
+    func testDashboardSnapshotStalenessThreshold() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(AppState.isSnapshotStale(updatedAt: nil, now: now))
+        XCTAssertFalse(
+            AppState.isSnapshotStale(
+                updatedAt: now.addingTimeInterval(-AppState.dashboardStaleAfter + 1),
+                now: now
+            )
+        )
+        XCTAssertTrue(
+            AppState.isSnapshotStale(
+                updatedAt: now.addingTimeInterval(-AppState.dashboardStaleAfter - 1),
+                now: now
+            )
+        )
+    }
+
+    @MainActor
     func testAppStateMergePingTaskListsPreservesTargetHistoryAndLatency() {
         let history = [PingPoint(time: Date().addingTimeInterval(-60), latencyMs: 42)]
         let existing = [

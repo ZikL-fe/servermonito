@@ -90,6 +90,8 @@ public final class AppState: ObservableObject {
     @Published public var nodesByPanel: [UUID: [ServerNode]] = [:]
     @Published public var connectionStates: [UUID: ConnectionState] = [:]
     @Published public var initialTelemetryPanelIDs: Set<UUID> = []
+    @Published public private(set) var refreshingPanelIDs: Set<UUID> = []
+    @Published public private(set) var lastDataUpdateAtByPanel: [UUID: Date] = [:]
     @Published public var appearance: AppearanceSettings = AppearanceSettings() {
         didSet {
             syncNetworkSettings()
@@ -158,6 +160,7 @@ public final class AppState: ObservableObject {
     private var pendingWeightOverrides: [UUID: [String: Int]] = [:]
     private var lastBackgroundedAt: Date?
     private let storageURL: URL
+    public static let dashboardStaleAfter: TimeInterval = 90
 
     public init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -179,7 +182,6 @@ public final class AppState: ObservableObject {
             panels = [demoPanel]
             saveToDisk()
         }
-        startAllStreams()
     }
 
     private func syncNetworkSettings() {
@@ -836,7 +838,15 @@ public final class AppState: ObservableObject {
     // MARK: - Panel Lifecycle & Shared Streams
 
     public func startAllStreams() {
-        for panel in visiblePanels {
+        for panel in visiblePanels where connectionStates[panel.id]?.isCloudflareChallenge != true {
+            startStream(for: panel)
+        }
+    }
+
+    public func ensureAllStreamsRunning() {
+        for panel in visiblePanels
+        where connectionStates[panel.id]?.isCloudflareChallenge != true
+            && (streamTasks[panel.id] == nil || connectionStates[panel.id]?.isExpiredOrFailed == true) {
             startStream(for: panel)
         }
     }
@@ -848,7 +858,7 @@ public final class AppState: ObservableObject {
             task.cancel()
             streamTasks.removeValue(forKey: panelID)
         }
-        for panel in visiblePanels {
+        for panel in visiblePanels where connectionStates[panel.id]?.isCloudflareChallenge != true {
             startStream(for: panel)
         }
     }
@@ -868,18 +878,15 @@ public final class AppState: ObservableObject {
         case .background:
             lastBackgroundedAt = Date()
         case .active:
-            let backgroundDuration = lastBackgroundedAt.map { Date().timeIntervalSince($0) }
+            guard lastBackgroundedAt != nil else {
+                ensureAllStreamsRunning()
+                return
+            }
             lastBackgroundedAt = nil
-            if let backgroundDuration, backgroundDuration > 12 {
-                for panel in visiblePanels where connectionStates[panel.id]?.isCloudflareChallenge != true {
-                    startStream(for: panel)
-                }
-            } else {
-                for panel in visiblePanels
-                where (streamTasks[panel.id] == nil || connectionStates[panel.id] != .connected)
-                    && connectionStates[panel.id]?.isCloudflareChallenge != true {
-                    startStream(for: panel)
-                }
+            Task { [weak self] in
+                guard let self else { return }
+                await refreshAllNow()
+                reconnectAllStreams()
             }
         case .inactive:
             break
@@ -898,9 +905,33 @@ public final class AppState: ObservableObject {
     }
 
     public func refreshAllNow() async {
-        for panel in visiblePanels {
-            await refreshPanel(panel)
+        _ = await refreshPanels(visiblePanels)
+    }
+
+    public func refreshForBackground() async -> Bool {
+        await refreshPanels(visiblePanels)
+    }
+
+    private func refreshPanels(_ panelsToRefresh: [PanelConfig]) async -> Bool {
+        guard !panelsToRefresh.isEmpty else { return true }
+        return await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+            for panel in panelsToRefresh {
+                group.addTask { [weak self] in
+                    guard let self else { return false }
+                    return await refreshPanel(panel)
+                }
+            }
+            var allSucceeded = true
+            for await succeeded in group {
+                allSucceeded = allSucceeded && succeeded
+            }
+            return allSucceeded
         }
+    }
+
+    public static func isSnapshotStale(updatedAt: Date?, now: Date = Date()) -> Bool {
+        guard let updatedAt else { return true }
+        return now.timeIntervalSince(updatedAt) > dashboardStaleAfter
     }
 
     private func needsInitialAuthentication(for panel: PanelConfig, secrets: PanelSecrets?) -> Bool {
@@ -918,7 +949,11 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func refreshPanel(_ panel: PanelConfig) async {
+    @discardableResult
+    public func refreshPanel(_ panel: PanelConfig) async -> Bool {
+        guard refreshingPanelIDs.insert(panel.id).inserted else { return false }
+        defer { refreshingPanelIDs.remove(panel.id) }
+
         let panelAdapter = adapter(for: panel)
         var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
@@ -938,6 +973,7 @@ public final class AppState: ObservableObject {
             }
             let nodes = try await panelAdapter.fetchNodes(secrets: secrets)
             nodesByPanel[panel.id] = mergeIncomingNodes(nodes, into: panel.id)
+            lastDataUpdateAtByPanel[panel.id] = Date()
             if !initialTelemetryPanelIDs.contains(panel.id) {
                 initialTelemetryPanelIDs.insert(panel.id)
             }
@@ -946,6 +982,7 @@ public final class AppState: ObservableObject {
             }
             publishWidgetSnapshots(force: true)
             scheduleExpiryNotificationsIfNeeded()
+            return true
         } catch let err as PanelAdapterError {
             switch err {
             case .cloudflareChallenge(let challengeURL, let msg):
@@ -955,8 +992,10 @@ public final class AppState: ObservableObject {
             default:
                 connectionStates[panel.id] = .failed(err.localizedDescription)
             }
+            return false
         } catch {
             connectionStates[panel.id] = .failed(error.localizedDescription)
+            return false
         }
     }
 
@@ -1002,6 +1041,7 @@ public final class AppState: ObservableObject {
                     Task { @MainActor in
                         guard let self, self.activeStreamTokens[panel.id] == streamToken else { return }
                         self.nodesByPanel[panel.id] = self.mergeIncomingNodes(nodes, into: panel.id)
+                        self.lastDataUpdateAtByPanel[panel.id] = Date()
                         if !self.initialTelemetryPanelIDs.contains(panel.id) {
                             self.initialTelemetryPanelIDs.insert(panel.id)
                         }
@@ -1101,6 +1141,7 @@ public final class AppState: ObservableObject {
         panels.removeAll { $0.id == panelID }
         nodesByPanel.removeValue(forKey: panelID)
         connectionStates.removeValue(forKey: panelID)
+        lastDataUpdateAtByPanel.removeValue(forKey: panelID)
         initialTelemetryPanelIDs.remove(panelID)
         customNodeOrder.removeAll { $0.hasPrefix("\(panelID.uuidString):") }
         historyCache = historyCache.filter { !$0.key.hasPrefix("\(panelID.uuidString):") }
