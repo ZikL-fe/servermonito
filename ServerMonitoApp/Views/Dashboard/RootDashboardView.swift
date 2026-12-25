@@ -103,6 +103,8 @@ struct RootDashboardView: View {
             LazyVStack(spacing: 14) {
                 headerToolbar
 
+                DashboardSummaryView()
+
                 if isShowingSearch {
                     searchBar
                 }
@@ -133,8 +135,10 @@ struct RootDashboardView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 24)
+            .padding(.bottom, 32)
         }
+        .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .refreshable {
             await appState.refreshAllNow()
         }
@@ -143,122 +147,82 @@ struct RootDashboardView: View {
     // MARK: - Header Toolbar (Matches IMG_0145 & IMG_0146)
 
     private var headerToolbar: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Menu {
-                Button {
-                    appState.selectedPanelID = nil
-                } label: {
-                    Label("全部面板 (\(appState.panels.count))", systemImage: appState.selectedPanelID == nil ? "checkmark" : "square.stack.3d.up")
-                }
-                Divider()
-                ForEach(appState.panels) { panel in
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("服务器")
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .contentTransition(.opacity)
+
+                Menu {
                     Button {
-                        appState.selectedPanelID = panel.id
+                        withAnimation(.snappy(duration: 0.25)) {
+                            appState.selectedPanelID = nil
+                        }
                     } label: {
-                        Label("\(panel.name) (\(panel.type.displayName))", systemImage: appState.selectedPanelID == panel.id ? "checkmark" : panel.type.symbolName)
+                        Label("全部面板 (\(appState.panels.count))", systemImage: appState.selectedPanelID == nil ? "checkmark" : "square.stack.3d.up")
                     }
-                }
-                Divider()
-                Button {
-                    isShowingAddPanel = true
-                } label: {
-                    Label("添加面板 / SSH 主机", systemImage: "plus.circle")
-                }
-            } label: {
-                HStack(alignment: .center, spacing: 8) {
-                    ServerMonitoBrandLogoView()
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(headerPanelDisplayName)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-
-                        if appState.appearance.showAggregatedTraffic {
-                            Text("↓\(Formatters.speedCompact(appState.totalDownloadBps)) ↑\(Formatters.speedCompact(appState.totalUploadBps))")
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.72)
-                        } else {
-                            let onlineCount = appState.allNodes.filter(\.isOnline).count
-                            Text("\(onlineCount)/\(appState.allNodes.count) 在线")
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                        }
-
-                        TimelineView(.periodic(from: .now, by: 30)) { timeline in
-                            let updatedAt = latestDashboardDataUpdate
-                            let isStale = isDashboardSnapshotStale(at: timeline.date)
-                            let isRefreshing = dashboardPanelIDs.contains { appState.refreshingPanelIDs.contains($0) }
-                            HStack(spacing: 4) {
-                                if isRefreshing {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                    Text("同步中")
-                                } else if let updatedAt {
-                                    Circle()
-                                        .fill(isStale ? Color.orange : Color.green)
-                                        .frame(width: 5, height: 5)
-                                    Text(isStale ? "数据较旧" : "实时")
-                                    Text(updatedAt, style: .relative)
-                                } else {
-                                    Circle()
-                                        .fill(Color.secondary)
-                                        .frame(width: 5, height: 5)
-                                    Text("等待数据")
-                                }
+                    Divider()
+                    ForEach(appState.panels) { panel in
+                        Button {
+                            withAnimation(.snappy(duration: 0.25)) {
+                                appState.selectedPanelID = panel.id
                             }
-                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(isRefreshing ? Color.blue : (isStale ? Color.orange : Color.secondary))
-                            .lineLimit(1)
+                        } label: {
+                            Label("\(panel.name) (\(panel.type.displayName))", systemImage: appState.selectedPanelID == panel.id ? "checkmark" : panel.type.symbolName)
                         }
                     }
-                }
-            }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 6)
-
-            ServerMonitoGlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    // Circular + button
+                    Divider()
                     Button {
                         isShowingAddPanel = true
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .frame(width: 38, height: 38)
+                        Label("添加面板 / SSH 主机", systemImage: "plus.circle")
                     }
-                    .buttonStyle(.plain)
-                    .serverMonitoGlassCircle()
-                    .fixedSize()
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(headerPanelDisplayName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
 
-                    // Combined rounded pill [🔍 | ...]
-                    HStack(spacing: 0) {
-                        Button {
-                            withAnimation(.snappy) {
-                                isShowingSearch.toggle()
-                                if !isShowingSearch { appState.searchText = "" }
-                            }
-                        } label: {
-                            Image(systemName: isShowingSearch ? "xmark" : "magnifyingglass")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(isShowingSearch ? Color.blue : Color.primary)
-                                .frame(width: 40, height: 38)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+            Spacer(minLength: 6)
 
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.12))
-                            .frame(width: 1, height: 18)
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.snappy(duration: 0.25)) {
+                        isShowingSearch.toggle()
+                        if !isShowingSearch { appState.searchText = "" }
+                    }
+                } label: {
+                    Image(systemName: isShowingSearch ? "xmark" : "magnifyingglass")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(ServerMonitoPressStyle())
+                .serverMonitoGlassCircle()
+                .accessibilityLabel(isShowingSearch ? "关闭搜索" : "搜索服务器")
 
-                        Menu {
+                Button {
+                    isShowingAddPanel = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(ServerMonitoPressStyle())
+                .serverMonitoGlassCircle()
+                .accessibilityLabel("添加面板或 SSH 主机")
+
+                Menu {
                             Menu("排序方式") {
                                 ForEach(NodeSortOption.allCases) { opt in
                                     Button {
@@ -313,9 +277,8 @@ struct RootDashboardView: View {
                         } label: {
                             ZStack(alignment: .topTrailing) {
                                 Image(systemName: "ellipsis")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 40, height: 38)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .frame(width: 40, height: 40)
                                     .contentShape(Rectangle())
                                 if appState.unreadInboxCount > 0 {
                                     Circle()
@@ -325,13 +288,12 @@ struct RootDashboardView: View {
                                 }
                             }
                         }
-                    }
-                    .serverMonitoLiquidGlassCapsule()
-                    .fixedSize()
-                }
+                        .buttonStyle(.plain)
+                        .serverMonitoGlassCircle()
+                        .accessibilityLabel("更多操作")
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
     }
 
     private var headerPanelDisplayName: String {
@@ -347,20 +309,6 @@ struct RootDashboardView: View {
     private var currentPanel: PanelConfig? {
         guard let id = appState.selectedPanelID else { return nil }
         return appState.panels.first(where: { $0.id == id })
-    }
-
-    private var latestDashboardDataUpdate: Date? {
-        dashboardPanelIDs.compactMap { appState.lastDataUpdateAtByPanel[$0] }.max()
-    }
-
-    private var dashboardPanelIDs: [UUID] {
-        appState.selectedPanelID.map { [$0] } ?? appState.visiblePanels.map(\.id)
-    }
-
-    private func isDashboardSnapshotStale(at date: Date) -> Bool {
-        dashboardPanelIDs.contains {
-            AppState.isSnapshotStale(updatedAt: appState.lastDataUpdateAtByPanel[$0], now: date)
-        }
     }
 
     private var searchBar: some View {
@@ -448,7 +396,9 @@ struct RootDashboardView: View {
                 ForEach(appState.availableGroups, id: \.self) { group in
                     let isSelected = appState.selectedGroup == group
                     Button {
-                        appState.selectedGroup = group
+                        withAnimation(.snappy(duration: 0.25)) {
+                            appState.selectedGroup = group
+                        }
                     } label: {
                         Text(group)
                             .font(.caption.weight(.semibold))
@@ -459,9 +409,11 @@ struct RootDashboardView: View {
                             .background(isSelected ? Color.blue : Color(.secondarySystemGroupedBackground), in: Capsule())
                             .foregroundStyle(isSelected ? .white : .primary)
                     }
+                    .buttonStyle(ServerMonitoPressStyle())
                 }
             }
         }
+        .scrollIndicators(.hidden)
     }
 
     // MARK: - Adaptive Node List / Grid
@@ -485,7 +437,7 @@ struct RootDashboardView: View {
                     )
                     .equatable()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ServerMonitoPressStyle())
                 .accessibilityHint("打开服务器详情，长按查看更多操作")
                 .contextMenu {
                     Button {
@@ -524,6 +476,8 @@ struct RootDashboardView: View {
                 }
             }
         }
+        .animation(.snappy(duration: 0.28), value: appState.filteredNodes.map(\.id))
+        .animation(.snappy(duration: 0.28), value: appState.appearance.cardStyle)
     }
 
     private var activeSortBar: some View {

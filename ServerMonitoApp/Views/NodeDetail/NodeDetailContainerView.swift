@@ -114,6 +114,7 @@ struct NodeDetailContainerView: View {
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopGesture()
         .sensoryFeedback(.selection, trigger: selectedTab)
+        .animation(.easeInOut(duration: 0.22), value: selectedTab)
         .onChange(of: selectedTab) { _, nextTab in
             visitedTabs.insert(nextTab)
         }
@@ -139,7 +140,9 @@ struct NodeDetailContainerView: View {
                     let isSelected = selectedTab == tab
                     Button {
                         if selectedTab != tab {
-                            selectedTab = tab
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                selectedTab = tab
+                            }
                         }
                     } label: {
                         VStack(spacing: 3) {
@@ -155,7 +158,7 @@ struct NodeDetailContainerView: View {
                         .padding(.bottom, 5)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ServerMonitoPressStyle())
                 }
             }
         }
@@ -203,7 +206,7 @@ struct NodeDetailContainerView: View {
                     .frame(width: 40, height: 40)
                     .serverMonitoGlassCircle()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ServerMonitoPressStyle())
             .fixedSize()
 
             Spacer(minLength: 8)

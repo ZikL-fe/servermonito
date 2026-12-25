@@ -89,7 +89,9 @@ public struct WebDAVSyncTarget: Identifiable, Codable, Hashable, Sendable {
 public struct AppearanceSettings: Codable, Hashable, Sendable {
     public var settingsVersion: Int = 2
     public var themeMode: AppThemeMode = .system
-    public var cardStyle: CardStyle = .gradient
+    // The light, information-first card is the most readable default on iPhone.
+    // Existing installations keep their saved preference when decoding.
+    public var cardStyle: CardStyle = .full
     public var flagStyle: FlagStyle = .square
     public var showAggregatedTraffic: Bool = true
     public var showCPUTemperature: Bool = true
@@ -166,7 +168,7 @@ public struct AppearanceSettings: Codable, Hashable, Sendable {
         let decodedVersion = try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 1
         settingsVersion = max(2, decodedVersion)
         themeMode = try c.decodeIfPresent(AppThemeMode.self, forKey: .themeMode) ?? .system
-        var resolvedCardStyle = try c.decodeIfPresent(CardStyle.self, forKey: .cardStyle) ?? .gradient
+        var resolvedCardStyle = try c.decodeIfPresent(CardStyle.self, forKey: .cardStyle) ?? .full
         var resolvedFlagStyle = try c.decodeIfPresent(FlagStyle.self, forKey: .flagStyle) ?? .square
         if decodedVersion < 2 {
             if resolvedCardStyle == .full {

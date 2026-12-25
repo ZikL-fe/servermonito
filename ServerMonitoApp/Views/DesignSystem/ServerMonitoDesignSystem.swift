@@ -116,6 +116,7 @@ public struct SkeletonShimmerPill: View {
     public var width: CGFloat? = nil
     public var height: CGFloat = 13
     public var isDarkSurface: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isAnimating = false
 
     public init(width: CGFloat? = nil, height: CGFloat = 13, isDarkSurface: Bool = true) {
@@ -133,6 +134,7 @@ public struct SkeletonShimmerPill: View {
             )
             .frame(width: width, height: height)
             .onAppear {
+                guard !reduceMotion else { return }
                 withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
                     isAnimating = true
                 }
@@ -185,7 +187,7 @@ public struct ServerMonitoCardSurface: ViewModifier {
                             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                                 .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.05), lineWidth: 0.8)
                         )
-                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.045), radius: 10, x: 0, y: 3)
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.16 : 0.035), radius: 8, x: 0, y: 2)
                 } else {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color.white)
@@ -193,7 +195,7 @@ public struct ServerMonitoCardSurface: ViewModifier {
                             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                                 .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.045), lineWidth: 0.8)
                         )
-                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.04), radius: 10, x: 0, y: 3)
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.14 : 0.03), radius: 8, x: 0, y: 2)
                 }
             }
     }
@@ -214,6 +216,24 @@ public extension View {
 
     func serverMonitoGlassCircle() -> some View {
         modifier(ServerMonitoLiquidGlassCapsuleModifier(shape: .circle, shadowRadius: 12, shadowY: 4))
+    }
+}
+
+/// A restrained press response used for primary dashboard controls and cards.
+/// It gives touch feedback without making the layout jump or adding a heavy shadow.
+public struct ServerMonitoPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: 0.16),
+                value: configuration.isPressed
+            )
     }
 }
 

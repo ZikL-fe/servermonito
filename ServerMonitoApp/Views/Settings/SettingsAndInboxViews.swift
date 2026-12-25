@@ -44,9 +44,9 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 // Header Title
                 Text("设置")
-                    .font(.headline.weight(.bold))
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 8)
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 6)
 
                 // Section 1: 面板管理
                 settingsSection(title: "面板管理") {
@@ -448,6 +448,7 @@ struct SettingsView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, isEmbeddedInTab ? 104 : 32)
         }
+        .scrollIndicators(.hidden)
         .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
         .toolbar(isEmbeddedInTab ? .hidden : .visible, for: .navigationBar)
     }
